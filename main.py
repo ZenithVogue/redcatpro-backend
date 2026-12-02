@@ -4,14 +4,14 @@ from fastapi.responses import FileResponse
 import os
 import tempfile
 import shutil
-from moviepy.editor import AudioFileClip, ImageClip, VideoFileClip, CompositeAudioClip, CompositeVideoClip, concatenate_videoclips
+from moviepy.editor import AudioFileClip, ImageClip, VideoFileClip, CompositeAudioClip
 
 app = FastAPI()
 
-# UI ကနေ လှမ်းခေါ်လို့ရအောင် CORS ဖွင့်ပေးရမယ်
+# CORS ဖွင့်ပေးထားတယ် (Vercel ကနေ လှမ်းခေါ်လို့ရအောင်)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"], 
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -23,16 +23,20 @@ def _fit_to_canvas(clip, w, h):
     clip = clip.crop(x_center=clip.w / 2, width=w, y_center=clip.h / 2, height=h)
     return clip
 
+@app.get("/")
+def read_root():
+    return {"status": "Red Cat Pro Backend is Running!"}
+
 @app.post("/generate")
 async def generate_video(
     audio: UploadFile = File(...),
     bgm: UploadFile = File(None),
     visual: UploadFile = File(...),
-    ratio: str = Form("16:9")
+    ratio: str = Form("16-9")
 ):
     workdir = tempfile.mkdtemp()
     try:
-        # ဖိုင်တွေကို Save မယ်
+        # 1. ဖိုင်တွေကို Save မယ်
         audio_path = os.path.join(workdir, audio.filename)
         with open(audio_path, "wb") as buffer:
             shutil.copyfileobj(audio.file, buffer)
@@ -42,19 +46,20 @@ async def generate_video(
             shutil.copyfileobj(visual.file, buffer)
 
         bgm_path = None
-        if bgm:
+        if bgm and bgm.filename != "":
             bgm_path = os.path.join(workdir, bgm.filename)
             with open(bgm_path, "wb") as buffer:
                 shutil.copyfileobj(bgm.file, buffer)
 
-        # Resolution သတ်မှတ်မယ်
+        # 2. Resolution သတ်မှတ်မယ်
         res_map = {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}
         w, h = res_map.get(ratio, (1280, 720))
 
-        # Video အပိုင်း ဆောက်မယ်
+        # 3. အသံဖိုင် ယူမယ်
         audio_clip = AudioFileClip(audio_path)
         duration = audio_clip.duration
         
+        # 4. ပုံ သို့မဟုတ် GIF ယူမယ်
         ext = visual.filename.lower()
         if ext.endswith(('.mp4', '.webm', '.gif')):
             vis_clip = VideoFileClip(visual_path)
@@ -67,7 +72,7 @@ async def generate_video(
 
         vis_clip = _fit_to_canvas(vis_clip, w, h)
 
-        # အသံတွေ ပေါင်းမယ်
+        # 5. BGM ရှိရင် ပေါင်းမယ်
         if bgm_path:
             bgm_clip = AudioFileClip(bgm_path).volumex(0.3)
             if bgm_clip.duration < duration:
@@ -80,10 +85,13 @@ async def generate_video(
 
         vis_clip = vis_clip.set_audio(final_audio)
         
+        # 6. ဗီဒီယို ထုတ်မယ်
         out_path = os.path.join(workdir, "output.mp4")
         vis_clip.write_videofile(out_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast")
 
+        # ဗီဒီယိုဖိုင်ကို ပြန်ပို့မယ်
         return FileResponse(out_path, media_type="video/mp4", filename="motivation_video.mp4")
         
     except Exception as e:
+        print(f"Error: {e}")
         return {"error": str(e)}
