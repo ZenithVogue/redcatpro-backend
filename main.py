@@ -85,11 +85,20 @@ async def generate_video(
 
         vis_clip = vis_clip.set_audio(final_audio)
         
-        # 6. ဗီဒီယို ထုတ်မယ်
+                # ဗီဒီယို ထုတ်မယ် (Ultrafast ကနေ fast ကို ပြောင်းမယ်)
         out_path = os.path.join(workdir, "output.mp4")
-        vis_clip.write_videofile(out_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast")
+        vis_clip.write_videofile(
+            out_path, 
+            fps=24, 
+            codec="libx264", 
+            audio_codec="aac", 
+            preset="fast" # <--- ဒီနေရာကို ပြင်တယ်
+        )
 
-        # ဗီဒီယိုဖိုင်ကို ပြန်ပို့မယ်
+        # ဖိုင်အရွယ်အစား စစ်မယ် (Debug အတွက်)
+        file_size = os.path.getsize(out_path)
+        print(f"Video generated! Size: {file_size} bytes")
+
         return FileResponse(out_path, media_type="video/mp4", filename="motivation_video.mp4")
         
     except Exception as e:
