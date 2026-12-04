@@ -5,6 +5,13 @@ import os
 import tempfile
 import shutil
 from moviepy.editor import AudioFileClip, ImageClip, VideoFileClip, CompositeAudioClip
+import PIL.Image
+if not hasattr(PIL.Image, 'ANTIALIAS'):
+    PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
+# ==============================================================
+
+app = FastAPI()
+# ... ကျန်တဲ့ ကုဒ်တွေ အတိုင်းပဲ ထားပါ ...
 
 app = FastAPI()
 
