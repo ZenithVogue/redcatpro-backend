@@ -4,4 +4,5 @@ python-multipart
 moviepy==1.0.3
 imageio
 imageio-ffmpeg
-Pillow
+numpy<2
+Pillow<12
