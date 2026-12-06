@@ -24,9 +24,12 @@ if not hasattr(PIL.Image, "ANTIALIAS"):
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
+    # Temporary permissive CORS for the Vercel frontend; this endpoint does not
+    # rely on browser cookies, so wildcard origins are valid without credentials.
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_credentials=False,
 )
 
 
