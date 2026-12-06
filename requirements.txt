@@ -6,3 +6,4 @@ imageio
 imageio-ffmpeg
 numpy<2
 Pillow<12
+edge-tts

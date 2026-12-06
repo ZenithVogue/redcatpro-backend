@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Optional
 
 import PIL.Image
+import edge_tts
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from moviepy.editor import (
     AudioFileClip,
     CompositeAudioClip,
@@ -21,15 +22,15 @@ from starlette.background import BackgroundTask
 if not hasattr(PIL.Image, "ANTIALIAS"):
     PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
 
-app = FastAPI()
-app.add_middleware(
-    CORSMiddleware,
-    # Temporary permissive CORS for the Vercel frontend; this endpoint does not
-    # rely on browser cookies, so wildcard origins are valid without credentials.
+api = FastAPI()
+# Wrap the entire ASGI app so CORS headers are also added to error responses.
+# The frontend does not use cookies, so wildcard origins must use credentials=False.
+app = CORSMiddleware(
+    app=api,
     allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    allow_credentials=False,
 )
 
 
@@ -46,12 +47,57 @@ def _fit_to_canvas(clip, width: int, height: int):
     )
 
 
-@app.get("/")
+@api.get("/")
 def read_root():
     return {"status": "Red Cat Pro Backend is Running!"}
 
 
-@app.post("/generate")
+@api.post("/tts")
+async def generate_tts(
+    text: str = Form(...),
+    voice: str = Form("my-MM-ThihaNeural"),
+):
+    tts_text = text.strip()
+    if not tts_text:
+        raise HTTPException(status_code=400, detail="Text must not be empty.")
+
+    print(f"Generating TTS for: {text}", flush=True)
+    workdir = tempfile.mkdtemp(prefix="redcat-tts-")
+    output_path = os.path.join(workdir, "generated-voice.mp3")
+    try:
+        communicator = edge_tts.Communicate(
+            tts_text,
+            voice.strip() or "my-MM-ThihaNeural",
+        )
+        await communicator.save(output_path)
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+            raise RuntimeError("The TTS service returned an empty audio file.")
+
+        return FileResponse(
+            output_path,
+            media_type="audio/mpeg",
+            filename="generated-voice.mp3",
+            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
+        )
+    except HTTPException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Text-to-speech generation failed: {exc}",
+        ) from exc
+
+
+@api.options("/generate")
+def generate_options():
+    # CORS middleware normally handles browser preflights before routing.
+    # This also keeps plain OPTIONS probes from returning 405 Method Not Allowed.
+    return Response(status_code=204)
+
+
+@api.post("/generate")
 def generate_video(
     audio: UploadFile = File(...),
     bgm: Optional[UploadFile] = File(None),
