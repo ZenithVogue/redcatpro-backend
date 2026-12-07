@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import tempfile
@@ -152,18 +153,37 @@ def generate_video(
 
         audio_clip = AudioFileClip(audio_path)
         clips_to_close.append(audio_clip)
-        duration = audio_clip.duration
+        target_duration = float(audio_clip.duration or 0)
+        if not math.isfinite(target_duration) or target_duration <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail="The uploaded audio has no valid duration.",
+            )
+        duration = target_duration
 
         visual_extension = Path(visual.filename or "").suffix.lower()
         if visual_extension in (".mp4", ".mov", ".m4v", ".webm", ".avi", ".gif"):
             source_visual = VideoFileClip(visual_path)
             clips_to_close.append(source_visual)
-            if source_visual.duration < duration:
-                visual_clip = source_visual.loop(duration=duration)
-            else:
-                visual_clip = source_visual.subclip(0, duration)
+            visual_clip = source_visual
         else:
-            visual_clip = ImageClip(visual_path).set_duration(duration)
+            visual_clip = ImageClip(visual_path).set_duration(target_duration)
+
+        visual_duration = getattr(visual_clip, "duration", None)
+        if (
+            visual_duration is None
+            or not math.isfinite(float(visual_duration))
+            or float(visual_duration) <= 0
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="The uploaded visual has no valid duration.",
+            )
+        if float(visual_duration) < target_duration:
+            visual_clip = visual_clip.loop(duration=target_duration)
+        elif float(visual_duration) > target_duration:
+            visual_clip = visual_clip.subclip(0, target_duration)
+        visual_clip = visual_clip.set_duration(target_duration)
         clips_to_close.append(visual_clip)
 
         base_video = _fit_to_canvas(visual_clip, width, height)
@@ -202,9 +222,10 @@ def generate_video(
         clips_to_close.append(final_video)
 
         output_path = os.path.join(workdir, "output.mp4")
+        output_fps = 24
         final_video.write_videofile(
             output_path,
-            fps=24,
+            fps=output_fps,
             codec="libx264",
             audio_codec="aac",
             preset="ultrafast",
@@ -216,6 +237,35 @@ def generate_video(
         if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
             raise RuntimeError("MoviePy did not produce a non-empty MP4 output.")
 
+        # Reopen the encoded file: a non-empty file alone does not guarantee a
+        # playable MP4 or that its audio/video streams have usable durations.
+        verified_video = None
+        try:
+            verified_video = VideoFileClip(output_path)
+            encoded_duration = verified_video.duration
+            if (
+                encoded_duration is None
+                or not math.isfinite(float(encoded_duration))
+                or float(encoded_duration) <= 0
+            ):
+                raise RuntimeError("The encoded MP4 has no valid video duration.")
+            duration_tolerance = (1 / output_fps) + 0.05
+            if abs(float(encoded_duration) - target_duration) > duration_tolerance:
+                raise RuntimeError(
+                    f"Encoded duration {encoded_duration:.3f}s does not match "
+                    f"audio duration {target_duration:.3f}s."
+                )
+            encoded_audio_duration = getattr(verified_video.audio, "duration", None)
+            if (
+                encoded_audio_duration is None
+                or not math.isfinite(float(encoded_audio_duration))
+                or float(encoded_audio_duration) <= 0
+            ):
+                raise RuntimeError("The encoded MP4 has no valid audio stream duration.")
+        finally:
+            if verified_video is not None:
+                verified_video.close()
+
         response = FileResponse(
             output_path,
             media_type="video/mp4",
@@ -225,6 +275,8 @@ def generate_video(
         response_ready = True
         return response
 
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=500,
