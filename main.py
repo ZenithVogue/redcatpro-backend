@@ -61,15 +61,15 @@ async def generate_tts(
     tts_text = text.strip()
     if not tts_text:
         raise HTTPException(status_code=400, detail="Text must not be empty.")
+    tts_voice = voice.strip()
+    if not tts_voice:
+        raise HTTPException(status_code=400, detail="Voice must not be empty.")
 
     print(f"Generating TTS for: {text}", flush=True)
     workdir = tempfile.mkdtemp(prefix="redcat-tts-")
     output_path = os.path.join(workdir, "generated-voice.mp3")
     try:
-        communicator = edge_tts.Communicate(
-            tts_text,
-            voice.strip() or "my-MM-ThihaNeural",
-        )
+        communicator = edge_tts.Communicate(tts_text, tts_voice)
         await communicator.save(output_path)
         if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
             raise RuntimeError("The TTS service returned an empty audio file.")
@@ -83,12 +83,12 @@ async def generate_tts(
     except HTTPException:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
-    except Exception as exc:
+    except Exception:
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(
             status_code=502,
-            detail=f"Text-to-speech generation failed: {exc}",
-        ) from exc
+            detail="Text-to-speech generation failed. Please check the text and voice, then try again.",
+        )
 
 
 @api.options("/generate")
