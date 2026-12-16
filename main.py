@@ -141,11 +141,11 @@ def _create_auto_placeholder_images(workdir, width, height):
     return paths
 
 
-def _atempo_audio(input_path, output_path, speed):
+def _atempo_audio(input_path, output_path, speed, volume=1.0):
     """Pitch-preserving audio speed using ffmpeg atempo; visuals are never sped up."""
     speed=float(speed)
     if not math.isfinite(speed) or not .5<=speed<=2: raise ValueError("Speed must be between 0.5 and 2.0.")
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-filter:a",f"atempo={speed:.8g}","-vn","-c:a","libmp3lame",output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-filter:a",f"atempo={speed:.8g},volume={volume:.8g}","-vn","-c:a","libmp3lame",output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     return output_path
 
 
@@ -405,12 +405,13 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
+async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
     selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
     if ratio not in {"16-9","9-16","1-1"}:raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
+    if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
     if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     if not text:raise HTTPException(status_code=400,detail="Script or category must not be empty.")
     if selected_mode=="script":
@@ -429,7 +430,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
     try:
         original=os.path.join(workdir,"voice.mp3"); await edge_tts.Communicate(script,voice).save(original)
         if not os.path.isfile(original) or not os.path.getsize(original):raise RuntimeError("TTS returned an empty file")
-        sped=os.path.join(workdir,"voice-sped.mp3"); _atempo_audio(original,sped,speed); probe=AudioFileClip(sped)
+        sped=os.path.join(workdir,"voice-sped.mp3"); _atempo_audio(original,sped,speed,volume); probe=AudioFileClip(sped)
         try:actual_duration=float(probe.duration or 0)
         finally:probe.close()
         if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
@@ -464,8 +465,23 @@ def _verify_image(path):
 
 
 @api.post("/generate")
-def generate_video(audio:UploadFile=File(...),gemini_api_key:Optional[str]=Form(None),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
+def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
+    if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
+    audio_segments=[item for item in (audios or []) if item is not None and item.filename]
+    if not audio_segments and audio is not None and audio.filename: audio_segments=[audio]
+    if not audio_segments: raise HTTPException(status_code=422,detail="Upload at least one audio segment.")
+    try:
+        parsed_overrides=json.loads(audio_overrides or "[]")
+        if not isinstance(parsed_overrides,list): raise ValueError
+    except (TypeError,ValueError): raise HTTPException(status_code=422,detail="audio_overrides must be a JSON array.")
+    override_map={}
+    for item in parsed_overrides:
+        if not isinstance(item,dict): continue
+        try: index=int(item.get("index")); item_volume=float(item.get("volume",volume)); item_speed=float(item.get("speed",speed))
+        except (TypeError,ValueError): raise HTTPException(status_code=422,detail="Invalid audio override.")
+        if not 0<=index<len(audio_segments) or not 0<=item_volume<=2 or not .5<=item_speed<=2 or not math.isfinite(item_volume) or not math.isfinite(item_speed): raise HTTPException(status_code=422,detail="Invalid audio override range.")
+        override_map[index]=(item_volume,item_speed)
     if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     # visuals is the opt-in multi-image field and wins whenever supplied.
     selected=[v for v in (visuals or []) if v is not None and v.filename]
@@ -475,8 +491,27 @@ def generate_video(audio:UploadFile=File(...),gemini_api_key:Optional[str]=Form(
     else:raise HTTPException(status_code=422,detail="Upload a visual or one to ten visuals.")
     workdir=tempfile.mkdtemp(prefix="redcat-studio-"); clips=[]; ready=False
     try:
-        audio_path=os.path.join(workdir,"audio"+_suffix(audio)); open(audio_path,"wb").write(audio.file.read())
-        sped=os.path.join(workdir,"sped-audio.mp3"); _atempo_audio(audio_path,sped,speed); audio_clip=AudioFileClip(sped); clips.append(audio_clip)
+        processed=[]
+        ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+        for index,segment in enumerate(audio_segments):
+            raw_path=os.path.join(workdir,f"audio-segment-{index}"+_suffix(segment,".bin")); open(raw_path,"wb").write(segment.file.read())
+            try:
+                probe=AudioFileClip(raw_path); raw_duration=float(probe.duration or 0); probe.close()
+                if not math.isfinite(raw_duration) or raw_duration<=0: raise ValueError("invalid duration")
+            except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} is not readable.") from exc
+            item_volume,item_speed=override_map.get(index,(volume,speed)); output_path=os.path.join(workdir,f"audio-processed-{index}.mp3")
+            try: _atempo_audio(raw_path,output_path,item_speed,item_volume)
+            except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} could not be processed.") from exc
+            processed.append(output_path)
+        if len(processed)==1: sped=processed[0]
+        else:
+            concat_list=os.path.join(workdir,"audio-concat.txt")
+            with open(concat_list,"w",encoding="utf-8") as handle:
+                for item in processed: handle.write("file '"+item.replace("'","'\\''")+"'\n")
+            sped=os.path.join(workdir,"concatenated-audio.mp3")
+            try: subprocess.run([ffmpeg,"-y","-f","concat","-safe","0","-i",concat_list,"-c:a","libmp3lame","-ar","44100","-ac","2",sped],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            except Exception as exc: raise HTTPException(status_code=422,detail="Audio segments could not be concatenated.") from exc
+        audio_clip=AudioFileClip(sped); clips.append(audio_clip)
         duration=float(audio_clip.duration or 0)
         if not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="The uploaded audio has no valid duration.")
         paths=[]

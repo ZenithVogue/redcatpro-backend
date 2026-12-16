@@ -43,3 +43,7 @@
 17. Extended `/generate` multi-visual exports to accept images, videos, and GIFs, distributing each item evenly across the audio timeline while looping short videos or trimming longer ones to their slot.
 18. Added `/visual-to-gif` using FFmpeg palette generation and palette application; conversion is limited to short clips and returns a cleaned-up GIF response.
 19. Prefer looping the original video over GIF conversion because GIFs can be larger and lower quality; GIF conversion is offered only for short clips when explicitly requested.
+
+## Multi-audio Dashboard support
+
+20. Added backward-compatible multi-audio `/generate` support using repeated `audios` fields, ordered concatenation, per-segment `audio_overrides`, bulk volume, and pitch-preserving speed adjustment. Mixed audio formats are normalized to a common MP3 stream before concatenation; Auto Studio remains single-script/edge-TTS based.
