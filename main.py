@@ -37,9 +37,9 @@ _GEMINI_WARNED = False
 _FONT_WARNINGS = set()
 
 
-def _gemini_client():
+def _gemini_client(request_key=None):
     global _GEMINI_WARNED
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    key = str(request_key or os.environ.get("GEMINI_API_KEY", "")).strip()
     if not key or genai is None:
         if not _GEMINI_WARNED:
             why = "GEMINI_API_KEY is not configured" if not key else "google-genai SDK is unavailable"
@@ -55,8 +55,8 @@ def _gemini_client():
         return None
 
 
-def _gemini_text(prompt: str, model="gemini-2.0-flash") -> str:
-    client = _gemini_client()
+def _gemini_text(prompt: str, model="gemini-2.0-flash", request_key=None) -> str:
+    client = _gemini_client(request_key)
     if client is None:
         raise RuntimeError("Gemini unavailable")
     response = client.models.generate_content(model=model, contents=prompt)
@@ -303,6 +303,22 @@ def _local_script(category,title=""):
     return f"{subject} အကြောင်းကို လက်တွေ့ကျကျ လေ့လာကြည့်ကြရအောင်။\n\nအရေးကြီးတဲ့အချက်က {subject} ကို နားလည်ပြီး အခြေအနေနဲ့ကိုက်ညီအောင် အသုံးချဖို့ ဖြစ်ပါတယ်။\n\nဒီနေ့သိရှိခဲ့တဲ့ အချက်တစ်ခုကို လက်တွေ့စမ်းသပ်ကြည့်ပါ။ ဆက်လက်လေ့လာခြင်းက ပိုကောင်းတဲ့ရလဒ်တွေ ဖန်တီးပေးနိုင်ပါတယ်။"
 
 
+def _request_gemini_key(request, fields=None):
+    fields = fields or {}
+    return str(fields.get("gemini_api_key") or request.headers.get("X-Gemini-Key") or "").strip()
+
+
+def _friendly_gemini_reason(exc):
+    text = str(exc).lower()
+    if any(token in text for token in ("401", "403", "unauth", "api key", "invalid")):
+        return "The API key was rejected. Check that it is valid and active."
+    if any(token in text for token in ("quota", "429", "resource_exhausted", "rate")):
+        return "The API key quota or rate limit was reached."
+    if any(token in text for token in ("timeout", "timed out", "network", "connection")):
+        return "Gemini could not be reached. Please try again."
+    return "Gemini could not verify this key. Please check it and try again."
+
+
 async def _request_fields(request):
     if "application/json" in request.headers.get("content-type",""):
         try:
@@ -311,12 +327,32 @@ async def _request_fields(request):
     form=await request.form(); return {k:form.get(k) for k in form.keys() if not hasattr(form.get(k),"filename")}
 
 
+@api.post("/verify-api-key")
+async def verify_api_key(request:Request):
+    fields = await _request_fields(request)
+    key = _request_gemini_key(request, fields)
+    if not key:
+        return {"ok": False, "reason": "No API key was provided."}
+    try:
+        client = _gemini_client(key)
+        if client is None:
+            return {"ok": False, "reason": "Gemini verification is unavailable on this server."}
+        await run_in_threadpool(lambda: client.models.generate_content(
+            model="gemini-2.0-flash",
+            contents="Reply with one word: OK",
+            config={"max_output_tokens": 1},
+        ))
+        return {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "reason": _friendly_gemini_reason(exc)}
+
+
 @api.post("/generate-ideas")
 async def generate_ideas(request:Request):
-    f=await _request_fields(request); category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]; language=str(f.get("language") or "my")
+    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]; language=str(f.get("language") or "my")
     prompt=("Return valid JSON only: {\"ideas\":[{\"id\":1,\"title\":\"...\",\"hook\":\"...\"}]}. Generate exactly 10 concise, engaging, useful Burmese video headlines. " f"Category: {category}; duration: {duration}; preferred language: {language}. Diversify ideas and keep them suitable for narration.")
     try:
-        data=_json_response(await run_in_threadpool(_gemini_text,prompt)); raw=data.get("ideas") if isinstance(data,dict) else None; ideas=[]
+        data=_json_response(await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)); raw=data.get("ideas") if isinstance(data,dict) else None; ideas=[]
         if isinstance(raw,list):
             for i,item in enumerate(raw[:10]):
                 if isinstance(item,dict) and str(item.get("title","")).strip():ideas.append({"id":item.get("id",i+1),"title":str(item["title"]).strip(),"hook":str(item.get("hook","")).strip()})
@@ -329,19 +365,19 @@ async def generate_ideas(request:Request):
 
 @api.post("/generate-script")
 async def generate_script(request:Request):
-    f=await _request_fields(request); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
+    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
     if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
     chars=max(50,int(_duration_seconds(duration)*2.5)); prompt=(f"Write useful, engaging Burmese narration for title {title!r} in category {category!r}. Duration {duration}, about {chars} Burmese characters (2.5 characters per second). Return only spoken script, no title or markdown.")
     try:
-        text=await run_in_threadpool(_gemini_text,prompt)
+        text=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)
         if len(text)<20:raise ValueError("script too short")
         return {"script":text}
     except Exception as exc:
         print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title)}
 
 
-def _auto_images_from_gemini(script,duration,workdir,width,height):
-    client=_gemini_client()
+def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None):
+    client=_gemini_client(request_key)
     if client is None:return []
     count=max(4,min(8,int(math.ceil(max(1,duration)/10))))
     try:
@@ -369,7 +405,7 @@ def _auto_images_from_gemini(script,duration,workdir,width,height):
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
+async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
     selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
@@ -385,7 +421,7 @@ async def generate_auto_video(mode:str=Form(...),content:str=Form(...),voice:str
         script=script.strip()[:5000]
         if not script:
             try:
-                script=await run_in_threadpool(_gemini_text,"Write an engaging, useful Burmese narration for category " + text + f". Target duration {duration}, roughly 2.5 characters per second. Return only the spoken script.")
+                script=await run_in_threadpool(_gemini_text,"Write an engaging, useful Burmese narration for category " + text + f". Target duration {duration}, roughly 2.5 characters per second. Return only the spoken script.",request_key=gemini_api_key)
                 if len(script)<20:raise ValueError("short script")
             except Exception as exc:
                 print(f"Warning: Auto Studio script fallback ({type(exc).__name__}).",flush=True); script=_local_script(text)
@@ -398,7 +434,7 @@ async def generate_auto_video(mode:str=Form(...),content:str=Form(...),voice:str
         finally:probe.close()
         if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
         width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}[ratio]
-        images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height)
+        images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height,gemini_api_key)
         if not images:images=_create_auto_placeholder_images(workdir,width,height)
         logo_path=None
         if logo is not None and logo.filename:
@@ -428,7 +464,7 @@ def _verify_image(path):
 
 
 @api.post("/generate")
-def generate_video(audio:UploadFile=File(...),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
+def generate_video(audio:UploadFile=File(...),gemini_api_key:Optional[str]=Form(None),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     # visuals is the opt-in multi-image field and wins whenever supplied.
@@ -488,7 +524,7 @@ def generate_video(audio:UploadFile=File(...),bgm:Optional[UploadFile]=File(None
 
 @api.post("/order-visuals")
 async def order_visuals(request:Request):
-    form=await request.form()
+    form=await request.form(); gemini_key=_request_gemini_key(request, form)
     # Starlette returns UploadFile instances; duck-typing also supports compatible ASGI test clients.
     images=[v for v in form.getlist("visuals") if hasattr(v,"filename") and v.filename]
     if not images:images=[v for v in form.getlist("images") if hasattr(v,"filename") and v.filename]
@@ -505,7 +541,7 @@ async def order_visuals(request:Request):
         paths=[]
         for i,upload in enumerate(images):
             path=os.path.join(workdir,f"image-{i}.img"); open(path,"wb").write(await upload.read()); _verify_image(path); paths.append(path)
-        order=list(range(len(paths))); client=_gemini_client()
+        order=list(range(len(paths))); client=_gemini_client(gemini_key)
         if client is not None and paths:
             try:
                 parts=[{"text":f"Order these images for a {duration:.2f}s timeline. Return JSON only {{\"indices\":[permutation of zero-based indices],\"duration_hints\":[seconds]}}. Match this context: {context or 'not specified'}. Each index once."}]
