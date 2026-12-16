@@ -200,14 +200,24 @@ def _parse_captions(raw: str) -> list[dict]:
             and item.get("role") != "title" and not item.get("is_title") and item.get("type") != "title"]
 
 
-def _font_for_size(size: int):
-    font_path = Path(__file__).parent / "assets" / "NotoSansMyanmar-Bold.ttf"
-    if font_path.exists():
+def _font_for_size(size: int, font_name: str = "NotoSansMyanmar-Bold"):
+    font_files = {
+        "NotoSansMyanmar-Bold": "NotoSansMyanmar-Bold.ttf",
+        "Noto Sans Myanmar Bold": "NotoSansMyanmar-Bold.ttf",
+        "Inter": "Inter-Regular.ttf",
+        "Inter-Regular": "Inter-Regular.ttf",
+        "Inter-Regular.ttf": "Inter-Regular.ttf",
+        "Serif": "DejaVuSerif.ttf",
+        "Monospace": "DejaVuSansMono.ttf",
+    }
+    file_name = font_files.get(str(font_name or ""), str(font_name or ""))
+    font_path = Path(__file__).parent / "assets" / file_name
+    if font_path.is_file():
         try:
             return PIL.ImageFont.truetype(str(font_path), size=size)
         except OSError:
             pass
-    print("Warning: NotoSansMyanmar-Bold.ttf unavailable; using PIL default font.", flush=True)
+    print(f"Warning: watermark font {font_name!r} unavailable; using PIL default font.", flush=True)
     return PIL.ImageFont.load_default()
 
 
@@ -278,27 +288,29 @@ def _position_for(position: str, width: int, height: int, clip):
     return ((width - clip.w) // 2, (height - clip.h) // 2)
 
 
-def _text_watermark_clip(text: str, position: str, width: int, height: int, duration: float, workdir: str):
+def _text_watermark_clip(text: str, position: str, width: int, height: int, duration: float, workdir: str, font_name: str = "NotoSansMyanmar-Bold", font_size: int = 0, opacity: float = 0.5, color: str = "#ffffff"):
     text = text.strip()
     if not text:
         return None
-    size = max(14, int(min(width, height) * 0.035))
-    font = _font_for_size(size)
+    size = max(14, int(font_size)) if int(font_size or 0) > 0 else max(14, int(min(width, height) * 0.035))
+    font = _font_for_size(size, font_name)
     probe = PIL.ImageDraw.Draw(PIL.Image.new("RGBA", (1, 1)))
     bbox = probe.textbbox((0, 0), text, font=font, stroke_width=1)
     image = PIL.Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = PIL.ImageDraw.Draw(image)
     temp = PIL.Image.new("RGBA", (bbox[2] - bbox[0] + 8, bbox[3] - bbox[1] + 8), (0, 0, 0, 0))
     temp_draw = PIL.ImageDraw.Draw(temp)
-    temp_draw.text((4 - bbox[0], 4 - bbox[1]), text, font=font, fill="#FFFFFF", stroke_width=1, stroke_fill="#000000")
+    alpha = max(0, min(255, int(float(opacity) * 255)))
+    text_color = _color(color, "#ffffff")[:7]
+    temp_draw.text((4 - bbox[0], 4 - bbox[1]), text, font=font, fill=f"{text_color}{alpha:02x}", stroke_width=1, stroke_fill=f"#000000{alpha:02x}")
     x, y = _position_for(position, width, height, ImageClip(temp))
     image.alpha_composite(temp, (int(x), int(y)))
     png = os.path.join(workdir, "watermark-text.png")
     image.save(png, "PNG")
-    return ImageClip(png).set_duration(duration).set_opacity(0.5)
+    return ImageClip(png).set_duration(duration)
 
 
-def _compose_layers(base_video, width: int, height: int, duration: float, workdir: str, captions_data: str, logo_path: str | None, logo_position: str, logo_width: int, logo_opacity: float, watermark_text: str):
+def _compose_layers(base_video, width: int, height: int, duration: float, workdir: str, captions_data: str, logo_path: str | None, logo_position: str, logo_width: int, logo_opacity: float, watermark_text: str, watermark_font: str = "NotoSansMyanmar-Bold", watermark_size: int = 0, watermark_position: str = "bottom-right", watermark_opacity: float = 0.5, watermark_color: str = "#ffffff"):
     layers = [base_video]
     layers.extend(_caption_clips(captions_data, width, height, duration, workdir))
     if logo_path:
@@ -306,13 +318,13 @@ def _compose_layers(base_video, width: int, height: int, duration: float, workdi
         logo_clip = logo_clip.set_opacity(max(0.0, min(1.0, float(logo_opacity))))
         logo_clip = logo_clip.set_position(lambda t: _position_for(logo_position, width, height, logo_clip))
         layers.append(logo_clip)
-    watermark = _text_watermark_clip(watermark_text, logo_position, width, height, duration, workdir)
+    watermark = _text_watermark_clip(watermark_text, watermark_position, width, height, duration, workdir, watermark_font, watermark_size, watermark_opacity, watermark_color)
     if watermark is not None:
         layers.append(watermark)
     return CompositeVideoClip(layers, size=(width, height))
 
 
-def _render_auto_video(audio_path: str, image_paths: list[str], output_path: str, ratio: str, workdir: str, speed: float = 1.0, captions_data: str = "{}", logo_path: str | None = None, logo_position: str = "top-right", logo_width: int = 100, logo_opacity: float = 1.0, watermark_text: str = "") -> float:
+def _render_auto_video(audio_path: str, image_paths: list[str], output_path: str, ratio: str, workdir: str, speed: float = 1.0, captions_data: str = "{}", logo_path: str | None = None, logo_position: str = "top-right", logo_width: int = 100, logo_opacity: float = 1.0, watermark_text: str = "", watermark_font: str = "NotoSansMyanmar-Bold", watermark_size: int = 0, watermark_position: str = "bottom-right", watermark_opacity: float = 0.5, watermark_color: str = "#ffffff") -> float:
     """Render generated stills and all export overlays. Idea titles are UI-only and never rendered in the export."""
     resolutions = {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}
     width, height = resolutions.get(ratio, resolutions["16-9"])
@@ -336,7 +348,7 @@ def _render_auto_video(audio_path: str, image_paths: list[str], output_path: str
             visuals.append(fitted_image)
             elapsed += segment_duration
         video_track = concatenate_videoclips(visuals, method="chain").set_duration(duration)
-        final_video = _compose_layers(video_track, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text).set_audio(audio_clip)
+        final_video = _compose_layers(video_track, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color).set_audio(audio_clip)
         opened_clips.extend([video_track, final_video])
         final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast", temp_audiofile=os.path.join(workdir, "auto-temp-audio.m4a"), remove_temp=True, logger=None)
         verified_video = VideoFileClip(output_path)
@@ -362,6 +374,11 @@ async def generate_auto_video(
     speed: float = Form(1.0),
     captions_data: str = Form("{}"),
     watermark_text: str = Form(""),
+    watermark_font: str = Form("NotoSansMyanmar-Bold"),
+    watermark_size: int = Form(0),
+    watermark_position: str = Form("bottom-right"),
+    watermark_opacity: float = Form(0.5),
+    watermark_color: str = Form("#ffffff"),
     logo: Optional[UploadFile] = File(None),
     logo_position: str = Form("top-right"),
     logo_width: int = Form(100),
@@ -416,7 +433,7 @@ async def generate_auto_video(
         if logo is not None and logo.filename:
             logo_path = os.path.join(workdir, "auto-logo" + (Path(logo.filename).suffix or ".png"))
             with open(logo_path, "wb") as destination: shutil.copyfileobj(logo.file, destination)
-        await run_in_threadpool(_render_auto_video, audio_path, image_paths, output_path, selected_ratio, workdir, speed, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text)
+        await run_in_threadpool(_render_auto_video, audio_path, image_paths, output_path, selected_ratio, workdir, speed, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color)
         response = FileResponse(
             output_path,
             media_type="video/mp4",
@@ -453,6 +470,11 @@ def generate_video(
     ratio: str = Form("16-9"),
     captions_data: str = Form("{}"),
     watermark_text: str = Form(""),
+    watermark_font: str = Form("NotoSansMyanmar-Bold"),
+    watermark_size: int = Form(0),
+    watermark_position: str = Form("bottom-right"),
+    watermark_opacity: float = Form(0.5),
+    watermark_color: str = Form("#ffffff"),
     logo: Optional[UploadFile] = File(None),
     logo_position: str = Form("top-right"),
     logo_width: int = Form(100),
@@ -504,7 +526,7 @@ def generate_video(
             clips_to_close.append(bgm_clip)
             final_audio = CompositeAudioClip([audio_clip, bgm_clip]); clips_to_close.append(final_audio)
         else: final_audio = audio_clip
-        final_video = _compose_layers(base_video, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text).set_duration(duration).set_audio(final_audio)
+        final_video = _compose_layers(base_video, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color).set_duration(duration).set_audio(final_audio)
         clips_to_close.append(final_video)
         output_path = os.path.join(workdir, "output.mp4")
         final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast", temp_audiofile=os.path.join(workdir, "temp-audio.m4a"), remove_temp=True, logger=None)
