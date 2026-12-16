@@ -36,3 +36,10 @@
 - [ ] Remove/rename a font asset in a disposable test copy and verify warning plus successful Pillow-default fallback; no ImageMagick is installed or invoked.
 - [ ] Verify MP4 has video/audio streams and both durations match the speed-adjusted audio; induce malformed input and confirm the temporary `redcat-*` directory is cleaned.
 - [ ] Run frontend integration checks separately: mode switching visibility; 60s default and duration options 60s/3m/5m/8m/10m/15m; custom category as content; Generate Ideas renders 10 items; script-generation fills textarea; Save Draft absent; preview ratios centered; caption padding controls update live; localStorage restore for duration/speed/padding/logos; AI image loading/fallback; no Auto Studio 10-image uploader; idea title absent from export; dark mode/mobile sidebar; no console errors or secrets in logs/repository.
+
+## API key discoverability and mixed visual media
+
+16. Added per-request Gemini-key activation support to the Auto Studio banner and shared frontend helper; saved keys continue to be sent automatically without re-entry.
+17. Extended `/generate` multi-visual exports to accept images, videos, and GIFs, distributing each item evenly across the audio timeline while looping short videos or trimming longer ones to their slot.
+18. Added `/visual-to-gif` using FFmpeg palette generation and palette application; conversion is limited to short clips and returns a cleaned-up GIF response.
+19. Prefer looping the original video over GIF conversion because GIFs can be larger and lower quality; GIF conversion is offered only for short clips when explicitly requested.

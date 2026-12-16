@@ -480,23 +480,28 @@ def generate_video(audio:UploadFile=File(...),gemini_api_key:Optional[str]=Form(
         duration=float(audio_clip.duration or 0)
         if not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="The uploaded audio has no valid duration.")
         paths=[]
-        legacy_video=len(selected)==1 and selected[0] is visual and Path(visual.filename or "").suffix.lower() in {".mp4",".mov",".m4v",".webm",".avi",".gif"}
+        media_types=[]
+        video_suffixes={".mp4",".mov",".m4v",".webm",".avi",".gif"}
         for i,upload in enumerate(selected):
             path=os.path.join(workdir,f"visual-{i+1}"+_suffix(upload,".img")); open(path,"wb").write(upload.file.read())
-            if not (legacy_video and i==0):_verify_image(path)
-            paths.append(path)
+            suffix=Path(upload.filename or "").suffix.lower(); content_type=str(getattr(upload,"content_type","") or "").lower()
+            is_video=suffix in video_suffixes or content_type.startswith("video/") or content_type=="image/gif"
+            if not is_video: _verify_image(path)
+            paths.append(path); media_types.append(is_video)
         width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720))
-        if legacy_video:
-            src=VideoFileClip(paths[0]); clips.append(src); sd=float(src.duration or 0)
-            if sd<=0:raise HTTPException(status_code=422,detail="The uploaded visual has no valid duration.")
-            fitted=src.loop(duration=duration) if sd<duration else src.subclip(0,duration); fitted=fitted.set_duration(duration); clips.append(fitted)
-            base=_fit_to_canvas(fitted,width,height); clips.append(base)
-        else:
-            each=duration/len(paths); elapsed=0; segments=[]
-            for i,path in enumerate(paths):
-                seg=duration-elapsed if i==len(paths)-1 else each; src=ImageClip(path).set_duration(seg); fit=_fit_to_canvas(src,width,height).set_duration(seg)
-                clips.extend([src,fit]); segments.append(fit); elapsed+=seg
-            base=concatenate_videoclips(segments,method="chain").set_duration(duration); clips.append(base)
+        each=duration/len(paths); elapsed=0; segments=[]
+        for i,path in enumerate(paths):
+            seg=duration-elapsed if i==len(paths)-1 else each
+            if media_types[i]:
+                src=VideoFileClip(path); clips.append(src); sd=float(src.duration or 0)
+                if not math.isfinite(sd) or sd<=0: raise HTTPException(status_code=422,detail="A visual video has no valid duration.")
+                fitted=src.loop(duration=seg) if sd<seg else src.subclip(0,seg)
+                fitted=fitted.set_duration(seg).without_audio(); clips.append(fitted)
+                fit=_fit_to_canvas(fitted,width,height).set_duration(seg); clips.append(fit)
+            else:
+                src=ImageClip(path).set_duration(seg); fit=_fit_to_canvas(src,width,height).set_duration(seg); clips.extend([src,fit])
+            segments.append(fit); elapsed+=seg
+        base=concatenate_videoclips(segments,method="chain").set_duration(duration); clips.append(base)
         bgm_clip=None
         if bgm is not None and bgm.filename:
             bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read())
@@ -520,6 +525,27 @@ def generate_video(audio:UploadFile=File(...),gemini_api_key:Optional[str]=Form(
             try:clip.close()
             except Exception:pass
         if not ready:shutil.rmtree(workdir,ignore_errors=True)
+
+
+@api.post("/visual-to-gif")
+async def visual_to_gif(file:UploadFile=File(...),fps:int=Form(12),max_width:int=Form(480),max_duration:float=Form(10)):
+    if not file.filename: raise HTTPException(status_code=422,detail="A visual file is required.")
+    if not 1<=fps<=30 or not 64<=max_width<=1920 or not 0.5<=max_duration<=10: raise HTTPException(status_code=422,detail="Invalid GIF conversion settings.")
+    workdir=tempfile.mkdtemp(prefix="redcat-gif-"); source=os.path.join(workdir,"source"+_suffix(file,".mp4")); output=os.path.join(workdir,"converted.gif")
+    try:
+        with open(source,"wb") as handle: handle.write(await file.read())
+        try:
+            probe=VideoFileClip(source); source_duration=float(probe.duration or 0); probe.close()
+        except Exception as exc: raise HTTPException(status_code=422,detail="The uploaded visual is not a readable video.") from exc
+        if not math.isfinite(source_duration) or source_duration<=0: raise HTTPException(status_code=422,detail="The uploaded visual has no valid duration.")
+        if source_duration>max_duration+0.05: raise HTTPException(status_code=422,detail=f"Videos longer than {max_duration:g} seconds cannot be converted to GIF.")
+        ffmpeg=imageio_ffmpeg.get_ffmpeg_exe(); vf=f"fps={fps},scale={max_width}:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+        subprocess.run([ffmpeg,"-y","-i",source,"-filter_complex",vf,"-t",str(max_duration),"-loop","0",output],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        if not os.path.isfile(output) or not os.path.getsize(output): raise RuntimeError("empty gif")
+        return FileResponse(output,media_type="image/gif",filename="converted.gif",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True))
+    except HTTPException: raise
+    except subprocess.CalledProcessError as exc: raise HTTPException(status_code=422,detail="GIF conversion failed for this visual.") from exc
+    except Exception as exc: raise HTTPException(status_code=500,detail="GIF conversion failed. Please try again.") from exc
 
 
 @api.post("/order-visuals")
