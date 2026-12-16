@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -15,6 +16,7 @@ import PIL.Image
 import PIL.ImageDraw
 import PIL.ImageFont
 import imageio_ffmpeg
+import httpx
 import edge_tts
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -308,6 +310,11 @@ def _request_gemini_key(request, fields=None):
     return str(fields.get("gemini_api_key") or request.headers.get("X-Gemini-Key") or "").strip()
 
 
+def _request_assemblyai_key(request, fields=None):
+    fields = fields or {}
+    return str(fields.get("assemblyai_api_key") or request.headers.get("X-AssemblyAI-Key") or os.environ.get("ASSEMBLYAI_API_KEY", "")).strip()
+
+
 def _friendly_gemini_reason(exc):
     text = str(exc).lower()
     if any(token in text for token in ("401", "403", "unauth", "api key", "invalid")):
@@ -330,9 +337,30 @@ async def _request_fields(request):
 @api.post("/verify-api-key")
 async def verify_api_key(request:Request):
     fields = await _request_fields(request)
+    provider = str(fields.get("provider") or "gemini").strip().lower()
+    if provider not in {"gemini", "assemblyai"}:
+        return {"ok": False, "reason": "Choose Gemini or AssemblyAI."}
+    if provider == "assemblyai":
+        key = _request_assemblyai_key(request, fields)
+        if not key:
+            return {"ok": False, "reason": "No AssemblyAI API key was provided."}
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+                response = await client.get("https://api.assemblyai.com/v2/account", headers={"Authorization": key})
+            if response.status_code == 200:
+                return {"ok": True}
+            if response.status_code in {401, 403}:
+                return {"ok": False, "reason": "The AssemblyAI API key was rejected. Check that it is valid and active."}
+            if response.status_code == 429:
+                return {"ok": False, "reason": "AssemblyAI rate limit or quota was reached."}
+            return {"ok": False, "reason": "AssemblyAI could not verify this key right now."}
+        except httpx.TimeoutException:
+            return {"ok": False, "reason": "AssemblyAI verification timed out. Please try again."}
+        except httpx.HTTPError:
+            return {"ok": False, "reason": "AssemblyAI could not be reached. Please try again."}
     key = _request_gemini_key(request, fields)
     if not key:
-        return {"ok": False, "reason": "No API key was provided."}
+        return {"ok": False, "reason": "No Gemini API key was provided."}
     try:
         client = _gemini_client(key)
         if client is None:
@@ -345,6 +373,56 @@ async def verify_api_key(request:Request):
         return {"ok": True}
     except Exception as exc:
         return {"ok": False, "reason": _friendly_gemini_reason(exc)}
+
+
+@api.post("/transcribe-audio")
+async def transcribe_audio(audio:UploadFile=File(...), assemblyai_api_key:Optional[str]=Form(None), language:str=Form("my"), request:Request=None):
+    fields={"assemblyai_api_key": assemblyai_api_key}
+    key=_request_assemblyai_key(request, fields)
+    if not key:
+        return {"transcript":"", "skipped":True, "reason":"no_key"}
+    if audio is None or not audio.filename:
+        raise HTTPException(status_code=422, detail="An audio file is required.")
+    try:
+        raw=await audio.read()
+        if not raw:
+            raise HTTPException(status_code=422, detail="The audio file is empty.")
+        headers={"Authorization":key}
+        timeout=httpx.Timeout(30.0, connect=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            upload_response=await client.post("https://api.assemblyai.com/v2/upload", headers=headers, content=raw)
+            if upload_response.status_code in {401,403}:
+                raise HTTPException(status_code=502, detail="AssemblyAI rejected the API key.")
+            upload_response.raise_for_status()
+            audio_url=upload_response.json().get("upload_url")
+            if not audio_url:
+                raise HTTPException(status_code=502, detail="AssemblyAI did not return an upload URL.")
+            payload={"audio_url":audio_url}
+            selected_language=str(language or "my").strip().lower()
+            if selected_language and selected_language != "auto": payload["language_code"]=selected_language
+            transcript_response=await client.post("https://api.assemblyai.com/v2/transcript", headers={**headers,"Content-Type":"application/json"}, json=payload)
+            if transcript_response.status_code in {401,403}:
+                raise HTTPException(status_code=502, detail="AssemblyAI rejected the API key.")
+            transcript_response.raise_for_status()
+            transcript_id=transcript_response.json().get("id")
+            if not transcript_id: raise HTTPException(status_code=502, detail="AssemblyAI did not return a transcript ID.")
+            deadline=asyncio.get_running_loop().time()+60
+            while asyncio.get_running_loop().time()<deadline:
+                await asyncio.sleep(2)
+                poll=await client.get(f"https://api.assemblyai.com/v2/transcript/{transcript_id}", headers=headers)
+                if poll.status_code in {401,403}: raise HTTPException(status_code=502, detail="AssemblyAI rejected the API key.")
+                poll.raise_for_status(); data=poll.json(); state=data.get("status")
+                if state == "completed": return {"transcript":str(data.get("text") or "")}
+                if state == "error": raise HTTPException(status_code=502, detail="AssemblyAI could not transcribe this audio.")
+        raise HTTPException(status_code=504, detail="AssemblyAI transcription timed out.")
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="AssemblyAI transcription timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="AssemblyAI could not be reached. Please try again.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="AssemblyAI transcription failed. Please try again.") from exc
 
 
 @api.post("/generate-ideas")

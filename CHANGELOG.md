@@ -47,3 +47,9 @@
 ## Multi-audio Dashboard support
 
 20. Added backward-compatible multi-audio `/generate` support using repeated `audios` fields, ordered concatenation, per-segment `audio_overrides`, bulk volume, and pitch-preserving speed adjustment. Mixed audio formats are normalized to a common MP3 stream before concatenation; Auto Studio remains single-script/edge-TTS based.
+
+## API provider keys and AssemblyAI
+
+- Rebuilt the frontend API Keys page from a shared provider configuration with independent visible key inputs, status, show/hide controls, save/test/clear actions, purpose badges, and official help links for Google Gemini and AssemblyAI.
+- Stored both optional provider keys together in `redcat.apiKeys` without overwriting the other provider; saved keys are masked to the final four characters in the UI and automatically attached to matching requests.
+- Added AssemblyAI key resolution from request field, `X-AssemblyAI-Key`, or `ASSEMBLYAI_API_KEY`, provider-aware verification, and `/transcribe-audio` with a safe `no_key` skip response.
