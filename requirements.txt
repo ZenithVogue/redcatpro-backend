@@ -1,9 +1,10 @@
-fastapi
-uvicorn
-python-multipart
+fastapi==0.115.12
+uvicorn==0.34.0
+python-multipart==0.0.20
 moviepy==1.0.3
-imageio
-imageio-ffmpeg
+imageio==2.37.0
+imageio-ffmpeg==0.6.0
 numpy<2
 Pillow<12
-edge-tts
+edge-tts==7.0.0
+google-genai==1.11.0

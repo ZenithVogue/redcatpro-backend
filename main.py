@@ -1,11 +1,13 @@
+import base64
+import io
+import json
 import math
 import os
 import random
 import shutil
-import tempfile
-import json
-import re
 import subprocess
+import tempfile
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -14,47 +16,70 @@ import PIL.ImageDraw
 import PIL.ImageFont
 import imageio_ffmpeg
 import edge_tts
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
-from moviepy.editor import (
-    AudioFileClip,
-    CompositeAudioClip,
-    CompositeVideoClip,
-    ImageClip,
-    VideoFileClip,
-    concatenate_videoclips,
-)
+from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip, VideoFileClip, concatenate_videoclips
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 # MoviePy 1.0.3 expects this Pillow alias, removed by newer Pillow versions.
 if not hasattr(PIL.Image, "ANTIALIAS"):
-    PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
+    PIL.Image.ANTIALIAS = PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image, "Resampling") else PIL.Image.LANCZOS
+try:  # Optional dependency: startup and local fallbacks work without it.
+    from google import genai
+except ImportError:  # pragma: no cover - deployment-dependent
+    genai = None
 
 api = FastAPI()
-# Wrap the entire ASGI app so CORS headers are also added to error responses.
-# The frontend does not use cookies, so wildcard origins must use credentials=False.
-app = CORSMiddleware(
-    app=api,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = CORSMiddleware(app=api, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+_GEMINI_WARNED = False
+_FONT_WARNINGS = set()
 
 
-def _fit_to_canvas(clip, width: int, height: int):
-    """Scale a source visual to fill the selected ratio, then center-crop it."""
+def _gemini_client():
+    global _GEMINI_WARNED
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key or genai is None:
+        if not _GEMINI_WARNED:
+            why = "GEMINI_API_KEY is not configured" if not key else "google-genai SDK is unavailable"
+            print(f"Warning: {why}; local fallbacks will be used.", flush=True)
+            _GEMINI_WARNED = True
+        return None
+    try:
+        return genai.Client(api_key=key)
+    except Exception as exc:
+        if not _GEMINI_WARNED:
+            print(f"Warning: Gemini initialization failed ({type(exc).__name__}); local fallbacks will be used.", flush=True)
+            _GEMINI_WARNED = True
+        return None
+
+
+def _gemini_text(prompt: str, model="gemini-2.0-flash") -> str:
+    client = _gemini_client()
+    if client is None:
+        raise RuntimeError("Gemini unavailable")
+    response = client.models.generate_content(model=model, contents=prompt)
+    text = getattr(response, "text", None)
+    if not text:
+        raise RuntimeError("Gemini returned no text")
+    return str(text).strip()
+
+
+def _json_response(text):
+    text = str(text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        if text.endswith("```"):
+            text = text[:-3]
+    return json.loads(text.strip())
+
+
+def _fit_to_canvas(clip, width, height):
     clip = clip.resize(height=height)
     if clip.w < width:
         clip = clip.resize(width=width)
-    return clip.crop(
-        x_center=clip.w / 2,
-        width=width,
-        y_center=clip.h / 2,
-        height=height,
-    )
+    return clip.crop(x_center=clip.w / 2, width=width, y_center=clip.h / 2, height=height)
 
 
 @api.get("/")
@@ -63,487 +88,437 @@ def read_root():
 
 
 @api.post("/tts")
-async def generate_tts(
-    text: str = Form(...),
-    voice: str = Form("my-MM-ThihaNeural"),
-):
-    tts_text = text.strip()
-    if not tts_text:
-        raise HTTPException(status_code=400, detail="Text must not be empty.")
-    tts_voice = voice.strip()
-    if not tts_voice:
-        raise HTTPException(status_code=400, detail="Voice must not be empty.")
-
-    print(f"Generating TTS for: {text}", flush=True)
+async def generate_tts(text: str = Form(...), voice: str = Form("my-MM-ThihaNeural")):
+    if not text.strip() or not voice.strip():
+        raise HTTPException(status_code=400, detail="Text and voice must not be empty.")
     workdir = tempfile.mkdtemp(prefix="redcat-tts-")
     output_path = os.path.join(workdir, "generated-voice.mp3")
     try:
-        communicator = edge_tts.Communicate(tts_text, tts_voice)
-        await communicator.save(output_path)
-        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-            raise RuntimeError("The TTS service returned an empty audio file.")
-
-        return FileResponse(
-            output_path,
-            media_type="audio/mpeg",
-            filename="generated-voice.mp3",
-            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
-        )
-    except HTTPException:
+        await edge_tts.Communicate(text.strip(), voice.strip()).save(output_path)
+        if not os.path.isfile(output_path) or not os.path.getsize(output_path):
+            raise RuntimeError("Empty TTS result")
+        return FileResponse(output_path, media_type="audio/mpeg", filename="generated-voice.mp3",
+                            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
+    except Exception as exc:
         shutil.rmtree(workdir, ignore_errors=True)
-        raise
-    except Exception:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise HTTPException(
-            status_code=502,
-            detail="Text-to-speech generation failed. Please check the text and voice, then try again.",
-        )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail="Text-to-speech generation failed. Please check the text and voice, then try again.") from exc
 
 
 AUTO_CATEGORY_SCRIPTS = {
-    "motivation": [
-        "အောင်မြင်မှုဆိုတာ တစ်ညတည်းနဲ့ ရောက်လာတာ မဟုတ်ပါဘူး။ နေ့တိုင်း မရပ်မနား ကြိုးစားတဲ့ ခြေလှမ်းသေးသေးလေးတွေကပဲ မင်းကို ပန်းတိုင်ဆီ ခေါ်ဆောင်သွားမှာပါ။",
-        "အခက်အခဲတွေ ကြုံလာတဲ့အခါ အရှုံးပေးဖို့ မဟုတ်ဘဲ သင်ယူဖို့ အခွင့်အရေးလို့ မြင်ကြည့်ပါ။ မင်းရဲ့ အားထုတ်မှုတိုင်းဟာ အနာဂတ်အတွက် ရင်းနှီးမြှုပ်နှံမှု ဖြစ်ပါတယ်။",
-        "ဒီနေ့ လုပ်နိုင်တဲ့ အရာလေးတစ်ခုကို အခုစလိုက်ပါ။ ယုံကြည်မှု၊ စည်းကမ်းနဲ့ ဇွဲရှိရင် မင်းရဲ့ အိပ်မက်တွေကို တကယ်ဖြစ်လာစေနိုင်ပါတယ်။",
-    ],
-    "business": [
-        "စီးပွားရေးလုပ်ငန်းတစ်ခုရဲ့ အခြေခံက ဖောက်သည်တွေရဲ့ တကယ့်လိုအပ်ချက်ကို နားလည်ပေးနိုင်ခြင်းပါ။ ပြဿနာတစ်ခုကို ပိုကောင်းတဲ့နည်းလမ်းနဲ့ ဖြေရှင်းပေးနိုင်ရင် ယုံကြည်မှုကို တည်ဆောက်နိုင်ပါတယ်။",
-        "အောင်မြင်တဲ့ လုပ်ငန်းရှင်တွေဟာ စိတ်ကူးတစ်ခုတည်းကို မမှီခိုကြပါဘူး။ စမ်းသပ်တယ်၊ ရလဒ်ကိုတိုင်းတာတယ်၊ သင်ယူပြီး ပြန်လည်ပြင်ဆင်ကြပါတယ်။",
-        "သေးငယ်တဲ့ ခြေလှမ်းကနေ စပြီး တန်ဖိုးရှိတဲ့ ဝန်ဆောင်မှုကို တစိုက်မတ်မတ် ပေးပါ။ ဖောက်သည်ရဲ့ ယုံကြည်မှုက ရေရှည်တိုးတက်မှုရဲ့ အရေးကြီးဆုံး အရင်းအနှီးဖြစ်ပါတယ်။",
-    ],
-    "health": [
-        "ကျန်းမာရေးကောင်းဖို့ အပြောင်းအလဲကြီးတွေကို တစ်ခါတည်း လုပ်စရာမလိုပါဘူး။ နေ့စဉ် လမ်းလျှောက်ခြင်း၊ ရေလုံလောက်စွာ သောက်ခြင်းနဲ့ အိပ်ချိန်မှန်ခြင်းက အစပြုနိုင်ပါတယ်။",
-        "ကိုယ်ခန္ဓာရဲ့ အချက်ပြမှုတွေကို နားထောင်ပါ။ အာဟာရမျှတတဲ့ အစားအစာနဲ့ အနားယူချိန်ပေးခြင်းက စွမ်းအင်ကို ပြန်လည်ဖြည့်တင်းပေးပါတယ်။",
-        "ဒီနေ့ ကိုယ့်အတွက် ကျန်းမာတဲ့ ရွေးချယ်မှုတစ်ခု လုပ်လိုက်ပါ။ သေးငယ်တဲ့ အလေ့အကျင့်ကောင်းတွေကို ဆက်လုပ်သွားရင် အချိန်ကြာလာတာနဲ့အမျှ ကြီးမားတဲ့ အကျိုးကျေးဇူးကို ရရှိနိုင်ပါတယ်။",
-    ],
-    "story": [
-        "တစ်ခါတုန်းက တောင်ပေါ်ရွာလေးတစ်ရွာမှာ မိုးခေါင်မှုကြောင့် လူတိုင်း စိတ်ပူနေကြပါတယ်။ အဲဒီရွာမှာ မေသက်ဆိုတဲ့ ကလေးမလေးတစ်ယောက် နေထိုင်ခဲ့ပါတယ်။",
-        "မေသက်က ရေစီးသံကို လိုက်ရှာရင်း တောင်ခြေက ကျောက်တုံးတွေအောက်မှာ ရေစမ်းလေးတစ်ခုကို တွေ့ခဲ့ပါတယ်။ သူမတစ်ယောက်တည်း မနိုင်တာကြောင့် ရွာသားတွေကို ခေါ်ပြီး လမ်းကြောင်းဖော်ဖို့ အတူတကွ ကြိုးစားခဲ့ကြပါတယ်။",
-        "ရက်အနည်းငယ်ကြာတော့ ရေဟာ ရွာထဲကို ပြန်ရောက်လာခဲ့ပါတယ်။ လူတိုင်းက မေသက်ကို ကျေးဇူးတင်ကြပြီး စုပေါင်းကြိုးစားမှုရဲ့ တန်ဖိုးကို သင်ယူခဲ့ကြပါတယ်။",
-    ],
-}
-
-AUTO_ALLOWED_VOICES = {
-    "my-MM-ThihaNeural",
-    "my-MM-NilarNeural",
-    "en-US-AndrewNeural",
-    "en-US-AriaNeural",
-    "en-US-GuyNeural",
-    "th-TH-NiwatNeural",
-    "th-TH-PremwadeeNeural",
-}
+    "motivation": ["အောင်မြင်မှုဆိုတာ တစ်ညတည်းနဲ့ ရောက်လာတာ မဟုတ်ပါဘူး။ နေ့တိုင်း ကြိုးစားတဲ့ ခြေလှမ်းသေးသေးလေးတွေက ပန်းတိုင်ဆီ ခေါ်ဆောင်သွားမှာပါ။", "အခက်အခဲတွေကို အရှုံးပေးဖို့ မဟုတ်ဘဲ သင်ယူဖို့ အခွင့်အရေးလို့ မြင်ကြည့်ပါ။ မင်းရဲ့ အားထုတ်မှုတိုင်းဟာ အနာဂတ်အတွက် ရင်းနှီးမြှုပ်နှံမှုပါ။", "ဒီနေ့ လုပ်နိုင်တဲ့ အရာလေးတစ်ခုကို အခုစလိုက်ပါ။ ယုံကြည်မှု၊ စည်းကမ်းနဲ့ ဇွဲရှိရင် အိပ်မက်တွေ တကယ်ဖြစ်လာနိုင်ပါတယ်။"],
+    "business": ["စီးပွားရေးလုပ်ငန်းတစ်ခုရဲ့ အခြေခံက ဖောက်သည်တွေရဲ့ တကယ့်လိုအပ်ချက်ကို နားလည်ပေးနိုင်ခြင်းပါ။ ပြဿနာကို ပိုကောင်းတဲ့နည်းလမ်းနဲ့ ဖြေရှင်းနိုင်ရင် ယုံကြည်မှုတည်ဆောက်နိုင်ပါတယ်။", "အောင်မြင်တဲ့ လုပ်ငန်းရှင်တွေဟာ စိတ်ကူးတစ်ခုတည်းကို မမှီခိုကြပါဘူး။ စမ်းသပ်တယ်၊ ရလဒ်တိုင်းတာတယ်၊ သင်ယူပြီး ပြင်ဆင်ကြပါတယ်။", "သေးငယ်တဲ့ ခြေလှမ်းကနေစပြီး တန်ဖိုးရှိတဲ့ ဝန်ဆောင်မှုကို တစိုက်မတ်မတ်ပေးပါ။ ဖောက်သည်ရဲ့ယုံကြည်မှုက ရေရှည်တိုးတက်မှုရဲ့ အရေးကြီးဆုံးအရင်းအနှီးပါ။"],
+    "health": ["ကျန်းမာရေးကောင်းဖို့ အပြောင်းအလဲကြီးတွေကို တစ်ခါတည်းလုပ်စရာမလိုပါဘူး။ နေ့စဉ်လမ်းလျှောက်ခြင်း၊ ရေလုံလောက်စွာသောက်ခြင်းနဲ့ အိပ်ချိန်မှန်ခြင်းက အစပြုနိုင်ပါတယ်။", "ကိုယ်ခန္ဓာရဲ့ အချက်ပြမှုတွေကို နားထောင်ပါ။ အာဟာရမျှတတဲ့အစားအစာနဲ့ အနားယူချိန်ပေးခြင်းက စွမ်းအင်ပြန်ဖြည့်ပေးပါတယ်။", "ဒီနေ့ ကိုယ့်အတွက် ကျန်းမာတဲ့ရွေးချယ်မှုတစ်ခုလုပ်လိုက်ပါ။ သေးငယ်တဲ့အလေ့အကျင့်ကောင်းတွေဟာ အချိန်ကြာလာတာနဲ့အမျှ အကျိုးကျေးဇူးများစေပါတယ်။"],
+    "story": ["တစ်ခါတုန်းက တောင်ပေါ်ရွာလေးတစ်ရွာမှာ မိုးခေါင်မှုကြောင့် လူတိုင်းစိတ်ပူနေကြပါတယ်။ အဲဒီရွာမှာ မေသက်ဆိုတဲ့ ကလေးမလေးတစ်ယောက် နေထိုင်ခဲ့ပါတယ်။", "မေသက်က ရေစီးသံကိုလိုက်ရှာရင်း တောင်ခြေက ကျောက်တုံးတွေအောက်မှာ ရေစမ်းလေးတစ်ခုကို တွေ့ခဲ့ပါတယ်။ ရွာသားတွေကိုခေါ်ပြီး လမ်းကြောင်းဖော်ဖို့ အတူတကွကြိုးစားခဲ့ကြပါတယ်။", "ရက်အနည်းငယ်ကြာတော့ ရေဟာ ရွာထဲကိုပြန်ရောက်လာခဲ့ပါတယ်။ လူတိုင်းက စုပေါင်းကြိုးစားမှုရဲ့တန်ဖိုးကို သင်ယူခဲ့ကြပါတယ်။"]}
+AUTO_ALLOWED_VOICES = {"my-MM-ThihaNeural", "my-MM-NilarNeural", "en-US-AndrewNeural", "en-US-AriaNeural", "en-US-GuyNeural", "th-TH-NiwatNeural", "th-TH-PremwadeeNeural"}
+IDEA_FALLBACKS = [
+    ("အလေ့အကျင့်သေးသေးလေးက ဘဝကို ဘယ်လိုပြောင်းလဲစေသလဲ", "ဒီနေ့ စတင်နိုင်တဲ့ အလွယ်ဆုံးအချက်က ဘာလဲ?"),
+    ("လူအများ မသိသေးတဲ့ အရေးကြီးသော အချက် ၅ ချက်", "ဒီအချက်တွေကို သိထားရင် သင့်ဆုံးဖြတ်ချက် ပြောင်းလဲနိုင်ပါတယ်။"),
+    ("အစပြုသူတိုင်း ရှောင်သင့်တဲ့ အမှားများ", "ပထမဆုံးခြေလှမ်းမှာ လူအများဆုံး လုပ်မိတဲ့ အမှားက ဒီတစ်ခုပါ။"),
+    ("အချိန်တိုအတွင်း ပိုကောင်းလာစေမည့် လက်တွေ့နည်းလမ်း", "မိနစ်အနည်းငယ်နဲ့ လုပ်နိုင်တဲ့ နည်းလမ်းတစ်ခုကို ကြည့်ပါ။"),
+    ("အောင်မြင်သူများ၏ နေ့စဉ်လုပ်လေ့ရှိသော အရာ", "ထူးခြားတဲ့ ရလဒ်တွေရဲ့ နောက်ကွယ်မှာ ဘာရှိသလဲ?"),
+    ("သင်ယနေ့ စမ်းကြည့်နိုင်သော ရိုးရှင်းသည့် စိန်ခေါ်မှု", "တစ်ပတ်လောက် ဒီနည်းကို စမ်းကြည့်မလား?"),
+    ("မှားယွင်းနေတတ်သော အယူအဆတစ်ခုကို ရှင်းပြခြင်း", "လူအများယုံကြည်နေတဲ့ ဒီအချက်က တကယ်မှန်ရဲ့လား?"),
+    ("ရွေးချယ်မှုကောင်းတစ်ခုအတွက် အဆင့်သုံးဆင့်", "ဆုံးဖြတ်ချက်မချခင် ဒီအချက်သုံးချက်ကို စဉ်းစားပါ။"),
+    ("နေ့စဉ်ပြဿနာတစ်ခုကို ပိုလွယ်စေမည့် အကြံပြုချက်", "ဒီပြဿနာကို ရိုးရိုးရှင်းရှင်း ဖြေရှင်းနိုင်ပါတယ်။"),
+    ("စတင်ဖို့ မနောက်ကျသေးကြောင်း သတိပေးချက်", "အခုစရင်တောင် သင့်ရဲ့ ပထမဆုံးခြေလှမ်း ဖြစ်နိုင်ပါတယ်။")]
 
 
-def _create_auto_placeholder_images(workdir: str, width: int, height: int) -> list[str]:
-    """Create four lightweight, abstract placeholder stills without external downloads."""
-    palette = [
-        (25, 31, 74), (93, 35, 111), (17, 105, 115), (157, 64, 52),
-        (35, 81, 124), (112, 84, 34), (57, 45, 105), (19, 111, 83),
-    ]
-    rng = random.SystemRandom()
-    paths = []
-    for index in range(4):
+def _create_auto_placeholder_images(workdir, width, height):
+    palette = [(25,31,74),(93,35,111),(17,105,115),(157,64,52),(35,81,124),(112,84,34),(57,45,105),(19,111,83)]
+    rng, paths = random.SystemRandom(), []
+    for i in range(4):
         first, second = rng.sample(palette, 2)
-        image = PIL.Image.new("RGB", (width, height))
-        draw = PIL.ImageDraw.Draw(image)
-        band = max(1, height // 180)
-        for y in range(0, height, band):
-            amount = y / max(1, height - 1)
-            color = tuple(round(first[channel] * (1 - amount) + second[channel] * amount) for channel in range(3))
-            draw.rectangle((0, y, width, min(height, y + band)), fill=color)
-
-        accent = rng.choice(palette)
-        radius = max(width, height) // 3
-        offset_x = rng.randint(-radius, width - radius // 2)
-        offset_y = rng.randint(-radius, height - radius // 2)
-        draw.ellipse((offset_x, offset_y, offset_x + radius * 2, offset_y + radius * 2), fill=accent)
-        draw.rounded_rectangle(
-            (int(width * 0.08), int(height * 0.72), int(width * 0.92), int(height * 0.78)),
-            radius=max(2, height // 80),
-            fill=(255, 255, 255),
-        )
-        path = os.path.join(workdir, f"auto-visual-{index + 1}.png")
-        image.save(path, format="PNG", optimize=True)
-        paths.append(path)
+        image = PIL.Image.new("RGB", (width,height)); draw = PIL.ImageDraw.Draw(image)
+        band = max(1,height//180)
+        for y in range(0,height,band):
+            amount=y/max(1,height-1); color=tuple(round(first[c]*(1-amount)+second[c]*amount) for c in range(3))
+            draw.rectangle((0,y,width,min(height,y+band)),fill=color)
+        radius=max(width,height)//3; x=rng.randint(-radius,width-radius//2); y=rng.randint(-radius,height-radius//2)
+        draw.ellipse((x,y,x+2*radius,y+2*radius),fill=rng.choice(palette))
+        path=os.path.join(workdir,f"auto-visual-{i+1}.png"); image.save(path,"PNG",optimize=True); paths.append(path)
     return paths
 
 
-def _atempo_audio(input_path: str, output_path: str, speed: float) -> str:
-    """Apply pitch-preserving speed with ffmpeg's atempo filter."""
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    subprocess.run(
-        [ffmpeg, "-y", "-i", input_path, "-filter:a", f"atempo={speed}", "-vn", output_path],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+def _atempo_audio(input_path, output_path, speed):
+    """Pitch-preserving audio speed using ffmpeg atempo; visuals are never sped up."""
+    speed=float(speed)
+    if not math.isfinite(speed) or not .5<=speed<=2: raise ValueError("Speed must be between 0.5 and 2.0.")
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-filter:a",f"atempo={speed:.8g}","-vn","-c:a","libmp3lame",output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     return output_path
 
 
-def _parse_captions(raw: str) -> list[dict]:
-    try:
-        parsed = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        return []
-    if isinstance(parsed, list):
-        items = parsed
-    elif isinstance(parsed, dict):
-        items = parsed.get("items", [])
-        if not isinstance(items, list):
-            items = []
-        global_style = parsed.get("global", {})
-        if isinstance(global_style, dict):
-            items = [{**global_style, **item} for item in items if isinstance(item, dict)]
-    else:
-        return []
-    return [item for item in items if isinstance(item, dict) and str(item.get("text", "")).strip()
-            and item.get("role") != "title" and not item.get("is_title") and item.get("type") != "title"]
+def _parse_captions(raw):
+    try: parsed=json.loads(raw or "{}")
+    except (TypeError,ValueError): return []
+    if isinstance(parsed,list): items=parsed
+    elif isinstance(parsed,dict):
+        # Accept the documented envelope and the legacy frontend's flat single-caption object.
+        items=parsed.get("items",[parsed] if "text" in parsed else []); global_style=parsed.get("global",{})
+        if not isinstance(items,list): items=[]
+        if isinstance(global_style,dict): items=[{**global_style,**item} for item in items if isinstance(item,dict)]
+    else: return []
+    # Idea titles are UI-only and never rendered in the export.
+    return [i for i in items if isinstance(i,dict) and i.get("enabled",True) is not False and str(i.get("text","")).strip() and str(i.get("role","")).lower()!="title" and not i.get("is_title") and str(i.get("type","")).lower()!="title"]
 
 
-def _font_for_size(size: int, font_name: str = "NotoSansMyanmar-Bold"):
-    font_files = {
-        "NotoSansMyanmar-Bold": "NotoSansMyanmar-Bold.ttf",
-        "Noto Sans Myanmar Bold": "NotoSansMyanmar-Bold.ttf",
-        "Inter": "Inter-Regular.ttf",
-        "Inter-Regular": "Inter-Regular.ttf",
-        "Inter-Regular.ttf": "Inter-Regular.ttf",
-        "Serif": "DejaVuSerif.ttf",
-        "Monospace": "DejaVuSansMono.ttf",
-    }
-    file_name = font_files.get(str(font_name or ""), str(font_name or ""))
-    font_path = Path(__file__).parent / "assets" / file_name
-    if font_path.is_file():
-        try:
-            return PIL.ImageFont.truetype(str(font_path), size=size)
-        except OSError:
-            pass
-    print(f"Warning: watermark font {font_name!r} unavailable; using PIL default font.", flush=True)
+def _font_for_size(size, font_name="NotoSansMyanmar-Bold", text=""):
+    assets=Path(__file__).parent/"assets"
+    myanmar=any("\u1000"<=c<="\u109f" for c in text)
+    font_map={"notosansmyanmar-bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar":"NotoSansMyanmar-Bold.ttf","inter":"Inter-Regular.ttf","inter-regular":"Inter-Regular.ttf","inter-regular.ttf":"Inter-Regular.ttf","serif":"DejaVuSerif.ttf","monospace":"DejaVuSansMono.ttf"}
+    requested=str(font_name or "NotoSansMyanmar-Bold")
+    candidates=["NotoSansMyanmar-Bold.ttf"] if myanmar else [font_map.get(requested.lower(),requested)]
+    for name in candidates:
+        path=assets/name
+        if path.is_file():
+            try: return PIL.ImageFont.truetype(str(path),size=max(1,int(size)))
+            except OSError: pass
+    key=tuple(candidates)
+    if key not in _FONT_WARNINGS:
+        print(f"Warning: font {candidates[0]!r} unavailable; falling back to Pillow default.",flush=True); _FONT_WARNINGS.add(key)
     return PIL.ImageFont.load_default()
 
 
-def _color(value, default):
-    value = str(value or default)
-    if not re.fullmatch(r"#[0-9a-fA-F]{6,8}", value):
-        return default
-    return value
+def _color(value,default):
+    import re
+    value=str(value or default)
+    return value if re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?",value) else default
 
 
-def _caption_clips(raw: str, width: int, height: int, duration: float, workdir: str):
-    clips = []
-    for index, item in enumerate(_parse_captions(raw)):
+def _opacity(value,default=1.0):
+    try: value=float(value)
+    except (TypeError,ValueError): value=default
+    if 1<value<=255: value/=255
+    return max(0,min(1,value))
+
+
+def _caption_clips(raw,width,height,duration,workdir):
+    clips=[]
+    for n,item in enumerate(_parse_captions(raw)):
         try:
-            start = max(0.0, float(item.get("start", 0)))
-            end = min(duration, float(item.get("end", duration)))
-            if end <= start:
-                continue
-            size = max(1, int(float(item.get("font_size", item.get("size", 18)))))
-            font = _font_for_size(size)
-            text = str(item.get("text", "")).strip()
-            stroke = max(0, int(float(item.get("outline_width", item.get("outlineWidth", 2)))))
-            draw_probe = PIL.ImageDraw.Draw(PIL.Image.new("RGBA", (1, 1)))
-            bbox = draw_probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-            pad_x = max(0, min(60, int(float(item.get("box_pad_x", 12)))))
-            pad_y = max(0, min(60, int(float(item.get("box_pad_y", 6)))))
-            box_w, box_h = text_w + pad_x * 2, text_h + pad_y * 2
-            position = item.get("position") if isinstance(item.get("position"), dict) else {}
-            x = position.get("x")
-            y = position.get("y")
-            if x is None:
-                x = (width - box_w) / 2
-            elif 0 <= float(x) <= 1:
-                x = float(x) * width
-            if y is None:
-                y = height - box_h - max(12, int(height * 0.08))
-            elif 0 <= float(y) <= 1:
-                y = float(y) * height
-            x, y = int(max(0, min(width - box_w, float(x)))), int(max(0, min(height - box_h, float(y))))
-            image = PIL.Image.new("RGBA", (width, height), (0, 0, 0, 0))
-            draw = PIL.ImageDraw.Draw(image)
-            bg_enabled = bool(item.get("bg_enabled", item.get("enabled", False)))
-            if bg_enabled:
-                bg = _color(item.get("bg_color"), "#000000")
-                opacity = max(0, min(255, int(float(item.get("bg_opacity", 0.7)) * 255)))
-                draw.rounded_rectangle((x, y, x + box_w, y + box_h), radius=max(0, int(float(item.get("corner_radius", 5)))), fill=bg[:7] + f"{opacity:02x}")
-            draw.text((x + pad_x - bbox[0], y + pad_y - bbox[1]), text, font=font,
-                      fill=_color(item.get("color"), "#FFD700"),
-                      stroke_width=stroke, stroke_fill=_color(item.get("outline_color"), "#000000"))
-            png = os.path.join(workdir, f"caption-{index}.png")
-            image.save(png, "PNG")
-            clip = ImageClip(png).set_start(start).set_duration(end - start)
-            clips.append(clip)
-        except (TypeError, ValueError, OSError) as exc:
-            print(f"Skipping invalid caption {index}: {exc}", flush=True)
+            start=max(0,float(item.get("start",0))); end=min(duration,float(item.get("end",duration)))
+            if not math.isfinite(start) or not math.isfinite(end) or end<=start: continue
+            text=str(item["text"]).strip(); size=max(1,min(300,int(float(item.get("font_size",item.get("size",18))))))
+            font=_font_for_size(size,text=text); stroke=max(0,min(30,int(float(item.get("outline_width",item.get("outlineWidth",2))))))
+            probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=stroke)
+            tw,th=max(1,bbox[2]-bbox[0]),max(1,bbox[3]-bbox[1]); px=max(0,min(60,int(float(item.get("box_pad_x",12))))); py=max(0,min(60,int(float(item.get("box_pad_y",6)))))
+            bw,bh=min(width,tw+2*px),min(height,th+2*py); pos=item.get("position") if isinstance(item.get("position"),dict) else {}
+            x,y=pos.get("x"),(pos.get("y"))
+            if x is None:x=(width-bw)/2
+            elif 0<=float(x)<=1:x=float(x)*width
+            if y is None:y=height-bh-max(12,int(height*.08))
+            elif 0<=float(y)<=1:y=float(y)*height
+            x=int(max(0,min(width-bw,float(x)))); y=int(max(0,min(height-bh,float(y))))
+            image=PIL.Image.new("RGBA",(width,height),(0,0,0,0)); draw=PIL.ImageDraw.Draw(image)
+            if bool(item.get("bg_enabled",item.get("enabled",False))):
+                bg=_color(item.get("bg_color"),"#000000")[:7]; alpha=round(_opacity(item.get("bg_opacity",.7),.7)*255)
+                draw.rounded_rectangle((x,y,x+bw,y+bh),radius=max(0,min(200,int(float(item.get("corner_radius",5))))),fill=f"{bg}{alpha:02x}")
+            draw.text((x+px-bbox[0],y+py-bbox[1]),text,font=font,fill=_color(item.get("color"),"#FFD700"),stroke_width=stroke,stroke_fill=_color(item.get("outline_color"),"#000000"))
+            path=os.path.join(workdir,f"caption-{n}.png"); image.save(path,"PNG"); clips.append(ImageClip(path).set_start(start).set_duration(end-start))
+        except (TypeError,ValueError,OSError,OverflowError) as exc:
+            print(f"Warning: skipping invalid caption {n} ({type(exc).__name__}).",flush=True)
     return clips
 
 
-def _position_for(position: str, width: int, height: int, clip):
-    margin = 12
-    position = position if position in {"top-left", "top-right", "bottom-left", "bottom-right", "center"} else "top-right"
-    if position == "top-left": return (margin, margin)
-    if position == "top-right": return (width - clip.w - margin, margin)
-    if position == "bottom-left": return (margin, height - clip.h - margin)
-    if position == "bottom-right": return (width - clip.w - margin, height - clip.h - margin)
-    return ((width - clip.w) // 2, (height - clip.h) // 2)
+def _position_for(position,width,height,clip):
+    margin=12
+    position=position if position in {"top-left","top-right","bottom-left","bottom-right","center"} else "top-right"
+    clip_width,clip_height=(clip.w,clip.h) if hasattr(clip,"w") else clip.size
+    return {"top-left":(margin,margin),"top-right":(width-clip_width-margin,margin),"bottom-left":(margin,height-clip_height-margin),"bottom-right":(width-clip_width-margin,height-clip_height-margin),"center":((width-clip_width)/2,(height-clip_height)/2)}[position]
 
 
-def _text_watermark_clip(text: str, position: str, width: int, height: int, duration: float, workdir: str, font_name: str = "NotoSansMyanmar-Bold", font_size: int = 0, opacity: float = 0.5, color: str = "#ffffff"):
-    text = text.strip()
-    if not text:
-        return None
-    size = max(14, int(font_size)) if int(font_size or 0) > 0 else max(14, int(min(width, height) * 0.035))
-    font = _font_for_size(size, font_name)
-    probe = PIL.ImageDraw.Draw(PIL.Image.new("RGBA", (1, 1)))
-    bbox = probe.textbbox((0, 0), text, font=font, stroke_width=1)
-    image = PIL.Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = PIL.ImageDraw.Draw(image)
-    temp = PIL.Image.new("RGBA", (bbox[2] - bbox[0] + 8, bbox[3] - bbox[1] + 8), (0, 0, 0, 0))
-    temp_draw = PIL.ImageDraw.Draw(temp)
-    alpha = max(0, min(255, int(float(opacity) * 255)))
-    text_color = _color(color, "#ffffff")[:7]
-    temp_draw.text((4 - bbox[0], 4 - bbox[1]), text, font=font, fill=f"{text_color}{alpha:02x}", stroke_width=1, stroke_fill=f"#000000{alpha:02x}")
-    x, y = _position_for(position, width, height, ImageClip(temp))
-    image.alpha_composite(temp, (int(x), int(y)))
-    png = os.path.join(workdir, "watermark-text.png")
-    image.save(png, "PNG")
-    return ImageClip(png).set_duration(duration)
+def _text_watermark_clip(text,position,width,height,duration,workdir,font_name="NotoSansMyanmar-Bold",font_size=0,opacity=.5,color="#ffffff"):
+    text=str(text or "").strip()
+    if not text:return None
+    size=max(14,min(500,int(font_size))) if int(font_size or 0)>0 else max(14,int(min(width,height)*.035))
+    font=_font_for_size(size,font_name,text); probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=1)
+    temp=PIL.Image.new("RGBA",(bbox[2]-bbox[0]+8,bbox[3]-bbox[1]+8),(0,0,0,0)); alpha=round(_opacity(opacity,.5)*255); c=_color(color,"#ffffff")[:7]
+    PIL.ImageDraw.Draw(temp).text((4-bbox[0],4-bbox[1]),text,font=font,fill=f"{c}{alpha:02x}",stroke_width=1,stroke_fill=f"#000000{alpha:02x}")
+    max_w,max_h=max(1,width-24),max(1,height-24)
+    if temp.width>max_w or temp.height>max_h:
+        scale=min(max_w/temp.width,max_h/temp.height)
+        resampling=PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image,"Resampling") else PIL.Image.LANCZOS
+        temp=temp.resize((max(1,int(temp.width*scale)),max(1,int(temp.height*scale))),resampling)
+    x,y=_position_for(position,width,height,temp); overlay=PIL.Image.new("RGBA",(width,height),(0,0,0,0)); overlay.alpha_composite(temp,(int(max(0,min(width-temp.width,x))),int(max(0,min(height-temp.height,y)))))
+    path=os.path.join(workdir,"watermark-text.png"); overlay.save(path,"PNG"); return ImageClip(path).set_duration(duration)
 
 
-def _compose_layers(base_video, width: int, height: int, duration: float, workdir: str, captions_data: str, logo_path: str | None, logo_position: str, logo_width: int, logo_opacity: float, watermark_text: str, watermark_font: str = "NotoSansMyanmar-Bold", watermark_size: int = 0, watermark_position: str = "bottom-right", watermark_opacity: float = 0.5, watermark_color: str = "#ffffff"):
-    layers = [base_video]
-    layers.extend(_caption_clips(captions_data, width, height, duration, workdir))
+def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff"):
+    # Required z-order: base video < captions < logo < watermark.
+    layers=[base]; layers.extend(_caption_clips(captions_data,width,height,duration,workdir))
     if logo_path:
-        logo_clip = ImageClip(logo_path).resize(width=max(20, min(500, int(logo_width)))).set_duration(duration)
-        logo_clip = logo_clip.set_opacity(max(0.0, min(1.0, float(logo_opacity))))
-        logo_clip = logo_clip.set_position(lambda t: _position_for(logo_position, width, height, logo_clip))
-        layers.append(logo_clip)
-    watermark = _text_watermark_clip(watermark_text, watermark_position, width, height, duration, workdir, watermark_font, watermark_size, watermark_opacity, watermark_color)
-    if watermark is not None:
-        layers.append(watermark)
-    return CompositeVideoClip(layers, size=(width, height))
+        clip=ImageClip(logo_path); desired=max(20,min(500,int(logo_width),width-24)); scale=min(desired/max(1,clip.w),(height-24)/max(1,clip.h))
+        clip=clip.resize(max(.01,scale)).set_duration(duration).set_opacity(_opacity(logo_opacity,1))
+        clip=clip.set_position(lambda t:_position_for(logo_position,width,height,clip)); layers.append(clip)
+    watermark=_text_watermark_clip(watermark_text,watermark_position,width,height,duration,workdir,watermark_font,watermark_size,watermark_opacity,watermark_color)
+    if watermark is not None:layers.append(watermark)
+    return CompositeVideoClip(layers,size=(width,height))
 
 
-def _render_auto_video(audio_path: str, image_paths: list[str], output_path: str, ratio: str, workdir: str, speed: float = 1.0, captions_data: str = "{}", logo_path: str | None = None, logo_position: str = "top-right", logo_width: int = 100, logo_opacity: float = 1.0, watermark_text: str = "", watermark_font: str = "NotoSansMyanmar-Bold", watermark_size: int = 0, watermark_position: str = "bottom-right", watermark_opacity: float = 0.5, watermark_color: str = "#ffffff") -> float:
-    """Render generated stills and all export overlays. Idea titles are UI-only and never rendered in the export."""
-    resolutions = {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}
-    width, height = resolutions.get(ratio, resolutions["16-9"])
-    opened_clips = []
-    verified_video = None
+def _verify_mp4(path,expected_duration):
+    if not os.path.isfile(path) or os.path.getsize(path)==0:raise RuntimeError("Encoder produced an empty MP4")
+    clip=VideoFileClip(path)
     try:
-        sped_audio = os.path.join(workdir, "auto-sped-audio.mp3")
-        _atempo_audio(audio_path, sped_audio, speed)
-        audio_clip = AudioFileClip(sped_audio)
-        opened_clips.append(audio_clip)
-        duration = float(audio_clip.duration or 0)
-        if not math.isfinite(duration) or duration <= 0:
-            raise RuntimeError("Generated voice audio has no valid duration.")
-        scene_duration = duration / len(image_paths)
-        visuals, elapsed = [], 0.0
-        for index, image_path in enumerate(image_paths):
-            segment_duration = duration - elapsed if index == len(image_paths) - 1 else scene_duration
-            source_image = ImageClip(image_path).set_duration(segment_duration)
-            fitted_image = _fit_to_canvas(source_image, width, height).set_duration(segment_duration)
-            opened_clips.extend([source_image, fitted_image])
-            visuals.append(fitted_image)
-            elapsed += segment_duration
-        video_track = concatenate_videoclips(visuals, method="chain").set_duration(duration)
-        final_video = _compose_layers(video_track, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color).set_audio(audio_clip)
-        opened_clips.extend([video_track, final_video])
-        final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast", temp_audiofile=os.path.join(workdir, "auto-temp-audio.m4a"), remove_temp=True, logger=None)
-        verified_video = VideoFileClip(output_path)
-        encoded_duration = verified_video.duration
-        if encoded_duration is None or not math.isfinite(float(encoded_duration)) or float(encoded_duration) <= 0:
-            raise RuntimeError("The generated MP4 has no valid video duration.")
-        if verified_video.audio is None or not verified_video.audio.duration:
-            raise RuntimeError("The generated MP4 has no audio stream.")
-        return duration
+        vd=float(clip.duration or 0); ad=float(clip.audio.duration or 0) if clip.audio is not None else 0
+        if not math.isfinite(vd) or vd<=0:raise RuntimeError("MP4 has no valid video duration")
+        if not math.isfinite(ad) or ad<=0:raise RuntimeError("MP4 has no valid audio duration")
+        tolerance=max(1.0,2/24)
+        if abs(vd-expected_duration)>tolerance or abs(ad-expected_duration)>tolerance:raise RuntimeError("MP4 duration does not match audio timeline")
+    finally:clip.close()
+
+
+def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff"):
+    """Render stills and overlays; Idea titles are UI-only and never rendered in the export."""
+    if not image_paths:raise ValueError("At least one visual is required")
+    width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720)); opened=[]
+    try:
+        sped=os.path.join(workdir,"auto-sped-audio.mp3"); _atempo_audio(audio_path,sped,speed); audio=AudioFileClip(sped); opened.append(audio)
+        duration=float(audio.duration or 0)
+        if not math.isfinite(duration) or duration<=0:raise RuntimeError("Audio has no valid duration")
+        each=duration/len(image_paths); elapsed=0; segments=[]
+        for i,path in enumerate(image_paths):
+            segment=duration-elapsed if i==len(image_paths)-1 else each
+            src=ImageClip(path).set_duration(segment); fitted=_fit_to_canvas(src,width,height).set_duration(segment); opened.extend([src,fitted]); segments.append(fitted); elapsed+=segment
+        track=concatenate_videoclips(segments,method="chain").set_duration(duration)
+        final=_compose_layers(track,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color).set_audio(audio)
+        opened.extend([track,final]); final.write_videofile(output_path,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"auto-temp.m4a"),remove_temp=True,logger=None)
+        _verify_mp4(output_path,duration); return duration
     finally:
-        if verified_video is not None: verified_video.close()
-        for clip in reversed(opened_clips):
-            try: clip.close()
-            except Exception: pass
+        for clip in reversed(opened):
+            try:clip.close()
+            except Exception:pass
+
+
+def _duration_seconds(value):
+    value=str(value or "60s").strip().lower()
+    try:return max(1,int(float(value[:-1])*60)) if value.endswith("m") else max(1,int(float(value[:-1]))) if value.endswith("s") else max(1,int(float(value)))
+    except (ValueError,TypeError):return 60
+
+
+def _local_script(category,title=""):
+    key=str(category or "").strip().lower()
+    if key in AUTO_CATEGORY_SCRIPTS:return "\n\n".join(AUTO_CATEGORY_SCRIPTS[key])
+    subject=(title or category or "ဒီအကြောင်းအရာ").strip()
+    return f"{subject} အကြောင်းကို လက်တွေ့ကျကျ လေ့လာကြည့်ကြရအောင်။\n\nအရေးကြီးတဲ့အချက်က {subject} ကို နားလည်ပြီး အခြေအနေနဲ့ကိုက်ညီအောင် အသုံးချဖို့ ဖြစ်ပါတယ်။\n\nဒီနေ့သိရှိခဲ့တဲ့ အချက်တစ်ခုကို လက်တွေ့စမ်းသပ်ကြည့်ပါ။ ဆက်လက်လေ့လာခြင်းက ပိုကောင်းတဲ့ရလဒ်တွေ ဖန်တီးပေးနိုင်ပါတယ်။"
+
+
+async def _request_fields(request):
+    if "application/json" in request.headers.get("content-type",""):
+        try:
+            data=await request.json(); return data if isinstance(data,dict) else {}
+        except Exception:return {}
+    form=await request.form(); return {k:form.get(k) for k in form.keys() if not hasattr(form.get(k),"filename")}
+
+
+@api.post("/generate-ideas")
+async def generate_ideas(request:Request):
+    f=await _request_fields(request); category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]; language=str(f.get("language") or "my")
+    prompt=("Return valid JSON only: {\"ideas\":[{\"id\":1,\"title\":\"...\",\"hook\":\"...\"}]}. Generate exactly 10 concise, engaging, useful Burmese video headlines. " f"Category: {category}; duration: {duration}; preferred language: {language}. Diversify ideas and keep them suitable for narration.")
+    try:
+        data=_json_response(await run_in_threadpool(_gemini_text,prompt)); raw=data.get("ideas") if isinstance(data,dict) else None; ideas=[]
+        if isinstance(raw,list):
+            for i,item in enumerate(raw[:10]):
+                if isinstance(item,dict) and str(item.get("title","")).strip():ideas.append({"id":item.get("id",i+1),"title":str(item["title"]).strip(),"hook":str(item.get("hook","")).strip()})
+        if len(ideas)!=10:raise ValueError("Gemini response did not contain 10 ideas")
+        return {"ideas":ideas}
+    except Exception as exc:
+        print(f"Warning: ideas fell back locally ({type(exc).__name__}).",flush=True)
+        return {"ideas":[{"id":i+1,"title":t,"hook":h} for i,(t,h) in enumerate(IDEA_FALLBACKS)]}
+
+
+@api.post("/generate-script")
+async def generate_script(request:Request):
+    f=await _request_fields(request); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
+    if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
+    chars=max(50,int(_duration_seconds(duration)*2.5)); prompt=(f"Write useful, engaging Burmese narration for title {title!r} in category {category!r}. Duration {duration}, about {chars} Burmese characters (2.5 characters per second). Return only spoken script, no title or markdown.")
+    try:
+        text=await run_in_threadpool(_gemini_text,prompt)
+        if len(text)<20:raise ValueError("script too short")
+        return {"script":text}
+    except Exception as exc:
+        print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title)}
+
+
+def _auto_images_from_gemini(script,duration,workdir,width,height):
+    client=_gemini_client()
+    if client is None:return []
+    count=max(4,min(8,int(math.ceil(max(1,duration)/10))))
+    try:
+        answer=client.models.generate_content(model="gemini-2.0-flash",contents=f"Split this narration into exactly {count} sequential scene beats. Return JSON only {{\"beats\":[\"...\"]}}.\n{script}")
+        parsed=_json_response(getattr(answer,"text","") or ""); beats=parsed.get("beats") if isinstance(parsed,dict) else None
+        if not isinstance(beats,list) or len(beats)<count:raise ValueError("invalid scene beats")
+        fixed="cinematic, consistent color palette, same art style across all scenes; cohesive editorial illustration, no text, no lettering, no logos"
+        prompts=[]
+        for beat in beats[:count]:
+            r=client.models.generate_content(model="gemini-2.0-flash",contents=f"Write one detailed image-generation prompt for this scene. Retain visual continuity. Fixed style: {fixed}. Scene: {str(beat)[:1000]}")
+            prompts.append(f"{fixed}. {str(getattr(r,'text','') or '').strip()}")
+        if any(len(p)<len(fixed)+5 for p in prompts):raise ValueError("missing prompts")
+        aspect={"16-9":"16:9","9-16":"9:16","1-1":"1:1"}.get(next((k for k,v in {"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.items() if v==(width,height)),"16-9"),"16:9")
+        paths=[]
+        for i,prompt in enumerate(prompts):
+            result=client.models.generate_images(model="imagen-3.0-generate-002",prompt=prompt,config={"number_of_images":1,"aspect_ratio":aspect,"seed":42+i})
+            items=getattr(result,"generated_images",[]) or []; data=getattr(getattr(items[0],"image",None),"image_bytes",None) if items else None
+            if not data:raise RuntimeError("empty image response")
+            path=os.path.join(workdir,f"gemini-scene-{i+1}.png"); open(path,"wb").write(data)
+            with PIL.Image.open(path) as image:image.verify()
+            paths.append(path)
+        return paths
+    except Exception as exc:
+        print(f"Warning: Gemini images failed ({type(exc).__name__}); placeholders will be used.",flush=True); return []
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(
-    mode: str = Form(...),
-    content: str = Form(...),
-    voice: str = Form("my-MM-ThihaNeural"),
-    ratio: str = Form("16-9"),
-    speed: float = Form(1.0),
-    captions_data: str = Form("{}"),
-    watermark_text: str = Form(""),
-    watermark_font: str = Form("NotoSansMyanmar-Bold"),
-    watermark_size: int = Form(0),
-    watermark_position: str = Form("bottom-right"),
-    watermark_opacity: float = Form(0.5),
-    watermark_color: str = Form("#ffffff"),
-    logo: Optional[UploadFile] = File(None),
-    logo_position: str = Form("top-right"),
-    logo_width: int = Form(100),
-    logo_opacity: float = Form(1.0),
-):
-    """Generate Edge TTS audio and compose it with locally-created AI-style visuals."""
-    selected_mode = mode.strip().lower()
-    provided_content = content.strip()
-    selected_voice = voice.strip() or "my-MM-ThihaNeural"
-    selected_ratio = ratio.strip()
-    if selected_mode not in {"script", "category"}:
-        raise HTTPException(status_code=422, detail="Mode must be 'script' or 'category'.")
-    if selected_voice not in AUTO_ALLOWED_VOICES:
-        raise HTTPException(status_code=422, detail="The selected voice is not supported.")
-    if selected_ratio not in {"16-9", "9-16", "1-1"}:
-        raise HTTPException(status_code=422, detail="Ratio must be 16-9, 9-16, or 1-1.")
-    if not 0.5 <= speed <= 2.0:
-        raise HTTPException(status_code=422, detail="Speed must be between 0.5 and 2.0.")
-
-    if selected_mode == "script":
-        if not provided_content:
-            raise HTTPException(status_code=400, detail="Script content must not be empty.")
-        if len(provided_content) > 5000:
-            raise HTTPException(status_code=413, detail="Script must be 5,000 characters or fewer.")
-        script_text = provided_content
+async def generate_auto_video(mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
+    selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
+    if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
+    if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
+    if ratio not in {"16-9","9-16","1-1"}:raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
+    if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    if not text:raise HTTPException(status_code=400,detail="Script or category must not be empty.")
+    if selected_mode=="script":
+        if len(text)>5000:raise HTTPException(status_code=413,detail="Script must be 5,000 characters or fewer.")
+        script=text
     else:
-        category = provided_content.lower()
-        if category in AUTO_CATEGORY_SCRIPTS:
-            script_text = "\n\n".join(AUTO_CATEGORY_SCRIPTS[category])
-        else:
-            # Custom categories are accepted as optional client input while the
-            # existing endpoint and response shape remain unchanged.
-            script_text = "\n\n".join([
-                f"ဒီနေ့ {provided_content} အကြောင်း အရေးကြီးတဲ့ အချက်တွေကို လေ့လာကြပါမယ်။",
-                f"{provided_content} ကို နားလည်ဖို့ အခြေခံအချက်တွေကို တစ်ဆင့်ချင်း စဉ်းစားကြည့်ပါ။",
-                f"အသိပညာကို လက်တွေ့အသုံးချပြီး {provided_content} နဲ့ ပတ်သက်တဲ့ ရလဒ်ကောင်းတွေ ဖန်တီးလိုက်ပါ။",
-            ])
-
-    workdir = tempfile.mkdtemp(prefix="redcat-auto-")
-    output_path = os.path.join(workdir, "redcat-auto-video.mp4")
-    response_ready = False
+        # Use the script the creator reviewed when supplied; otherwise create one from the category.
+        script=script.strip()[:5000]
+        if not script:
+            try:
+                script=await run_in_threadpool(_gemini_text,"Write an engaging, useful Burmese narration for category " + text + f". Target duration {duration}, roughly 2.5 characters per second. Return only the spoken script.")
+                if len(script)<20:raise ValueError("short script")
+            except Exception as exc:
+                print(f"Warning: Auto Studio script fallback ({type(exc).__name__}).",flush=True); script=_local_script(text)
+    workdir=tempfile.mkdtemp(prefix="redcat-auto-"); output=os.path.join(workdir,"redcat-auto-video.mp4"); ready=False
     try:
-        audio_path = os.path.join(workdir, "generated-voice.mp3")
-        print(f"Auto-Studio: generating {selected_mode} script with voice {selected_voice}.", flush=True)
-        await edge_tts.Communicate(script_text, selected_voice).save(audio_path)
-        if not os.path.isfile(audio_path) or os.path.getsize(audio_path) == 0:
-            raise RuntimeError("The TTS service returned an empty audio file.")
-
-        width, height = {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}[selected_ratio]
-        image_paths = _create_auto_placeholder_images(workdir, width, height)
-        logo_path = None
+        original=os.path.join(workdir,"voice.mp3"); await edge_tts.Communicate(script,voice).save(original)
+        if not os.path.isfile(original) or not os.path.getsize(original):raise RuntimeError("TTS returned an empty file")
+        sped=os.path.join(workdir,"voice-sped.mp3"); _atempo_audio(original,sped,speed); probe=AudioFileClip(sped)
+        try:actual_duration=float(probe.duration or 0)
+        finally:probe.close()
+        if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
+        width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}[ratio]
+        images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height)
+        if not images:images=_create_auto_placeholder_images(workdir,width,height)
+        logo_path=None
         if logo is not None and logo.filename:
-            logo_path = os.path.join(workdir, "auto-logo" + (Path(logo.filename).suffix or ".png"))
-            with open(logo_path, "wb") as destination: shutil.copyfileobj(logo.file, destination)
-        await run_in_threadpool(_render_auto_video, audio_path, image_paths, output_path, selected_ratio, workdir, speed, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color)
-        response = FileResponse(
-            output_path,
-            media_type="video/mp4",
-            filename="redcat-auto-video.mp4",
-            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
-        )
-        response_ready = True
-        return response
-    except HTTPException:
-        raise
+            logo_path=os.path.join(workdir,"logo"+Path(logo.filename).suffix); open(logo_path,"wb").write(await logo.read())
+        await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color)
+        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
+    except HTTPException:raise
     except Exception as exc:
-        print(f"Auto-Studio generation error: {exc}", flush=True)
-        raise HTTPException(
-            status_code=500,
-            detail="Auto-Studio could not create the video. Please try again.",
-        ) from exc
+        print(f"Auto-Studio generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Auto-Studio could not create the video. Please try again.") from exc
     finally:
-        if not response_ready:
-            shutil.rmtree(workdir, ignore_errors=True)
+        if not ready:shutil.rmtree(workdir,ignore_errors=True)
 
 
 @api.options("/generate")
-def generate_options():
-    # CORS middleware normally handles browser preflights before routing.
-    # This also keeps plain OPTIONS probes from returning 405 Method Not Allowed.
-    return Response(status_code=204)
+def generate_options():return Response(status_code=204)
+
+
+def _suffix(upload,default=".bin"):
+    suffix=Path(getattr(upload,"filename","") or "").suffix.lower()
+    return suffix[:12] if suffix and all(c.isalnum() or c=="." for c in suffix) else default
+
+
+def _verify_image(path):
+    try:
+        with PIL.Image.open(path) as image:image.verify()
+    except Exception as exc:raise HTTPException(status_code=422,detail="Every visuals upload must be a valid image file.") from exc
 
 
 @api.post("/generate")
-def generate_video(
-    audio: UploadFile = File(...),
-    bgm: Optional[UploadFile] = File(None),
-    visual: UploadFile = File(...),
-    ratio: str = Form("16-9"),
-    captions_data: str = Form("{}"),
-    watermark_text: str = Form(""),
-    watermark_font: str = Form("NotoSansMyanmar-Bold"),
-    watermark_size: int = Form(0),
-    watermark_position: str = Form("bottom-right"),
-    watermark_opacity: float = Form(0.5),
-    watermark_color: str = Form("#ffffff"),
-    logo: Optional[UploadFile] = File(None),
-    logo_position: str = Form("top-right"),
-    logo_width: int = Form(100),
-    logo_opacity: float = Form(1.0),
-    speed: float = Form(1.0),
-):
-    if not 0.5 <= speed <= 2.0:
-        raise HTTPException(status_code=422, detail="Speed must be between 0.5 and 2.0.")
-    workdir = tempfile.mkdtemp(prefix="redcat-studio-")
-    clips_to_close, response_ready = [], False
+def generate_video(audio:UploadFile=File(...),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
+    if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    # visuals is the opt-in multi-image field and wins whenever supplied.
+    selected=[v for v in (visuals or []) if v is not None and v.filename]
+    if selected:
+        if len(selected)>10:raise HTTPException(status_code=422,detail="At most 10 visuals are supported.")
+    elif visual is not None and visual.filename:selected=[visual]
+    else:raise HTTPException(status_code=422,detail="Upload a visual or one to ten visuals.")
+    workdir=tempfile.mkdtemp(prefix="redcat-studio-"); clips=[]; ready=False
     try:
-        audio_path = os.path.join(workdir, "audio" + (Path(audio.filename or "").suffix or ".bin"))
-        visual_path = os.path.join(workdir, "visual" + (Path(visual.filename or "").suffix or ".bin"))
-        with open(audio_path, "wb") as destination: shutil.copyfileobj(audio.file, destination)
-        with open(visual_path, "wb") as destination: shutil.copyfileobj(visual.file, destination)
-        bgm_path = None
-        if bgm is not None and bgm.filename:
-            bgm_path = os.path.join(workdir, "bgm" + (Path(bgm.filename).suffix or ".bin"))
-            with open(bgm_path, "wb") as destination: shutil.copyfileobj(bgm.file, destination)
-        logo_path = None
-        if logo is not None and logo.filename:
-            logo_path = os.path.join(workdir, "logo" + (Path(logo.filename).suffix or ".png"))
-            with open(logo_path, "wb") as destination: shutil.copyfileobj(logo.file, destination)
-        width, height = {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}.get(ratio, (1280, 720))
-        sped_audio_path = os.path.join(workdir, "sped-audio.mp3")
-        _atempo_audio(audio_path, sped_audio_path, speed)
-        audio_clip = AudioFileClip(sped_audio_path)
-        clips_to_close.append(audio_clip)
-        duration = float(audio_clip.duration or 0)
-        if not math.isfinite(duration) or duration <= 0: raise HTTPException(status_code=422, detail="The uploaded audio has no valid duration.")
-        visual_extension = Path(visual.filename or "").suffix.lower()
-        if visual_extension in (".mp4", ".mov", ".m4v", ".webm", ".avi", ".gif"):
-            source_visual = VideoFileClip(visual_path); clips_to_close.append(source_visual); visual_clip = source_visual
+        audio_path=os.path.join(workdir,"audio"+_suffix(audio)); open(audio_path,"wb").write(audio.file.read())
+        sped=os.path.join(workdir,"sped-audio.mp3"); _atempo_audio(audio_path,sped,speed); audio_clip=AudioFileClip(sped); clips.append(audio_clip)
+        duration=float(audio_clip.duration or 0)
+        if not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="The uploaded audio has no valid duration.")
+        paths=[]
+        legacy_video=len(selected)==1 and selected[0] is visual and Path(visual.filename or "").suffix.lower() in {".mp4",".mov",".m4v",".webm",".avi",".gif"}
+        for i,upload in enumerate(selected):
+            path=os.path.join(workdir,f"visual-{i+1}"+_suffix(upload,".img")); open(path,"wb").write(upload.file.read())
+            if not (legacy_video and i==0):_verify_image(path)
+            paths.append(path)
+        width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720))
+        if legacy_video:
+            src=VideoFileClip(paths[0]); clips.append(src); sd=float(src.duration or 0)
+            if sd<=0:raise HTTPException(status_code=422,detail="The uploaded visual has no valid duration.")
+            fitted=src.loop(duration=duration) if sd<duration else src.subclip(0,duration); fitted=fitted.set_duration(duration); clips.append(fitted)
+            base=_fit_to_canvas(fitted,width,height); clips.append(base)
         else:
-            visual_clip = ImageClip(visual_path).set_duration(duration)
-        visual_duration = getattr(visual_clip, "duration", None)
-        if visual_duration is None or not math.isfinite(float(visual_duration)) or float(visual_duration) <= 0:
-            raise HTTPException(status_code=422, detail="The uploaded visual has no valid duration.")
-        if float(visual_duration) < duration: visual_clip = visual_clip.loop(duration=duration)
-        elif float(visual_duration) > duration: visual_clip = visual_clip.subclip(0, duration)
-        visual_clip = visual_clip.set_duration(duration); clips_to_close.append(visual_clip)
-        base_video = _fit_to_canvas(visual_clip, width, height); clips_to_close.append(base_video)
-        if bgm_path:
-            sped_bgm = os.path.join(workdir, "sped-bgm.mp3")
-            _atempo_audio(bgm_path, sped_bgm, speed)
-            bgm_clip = AudioFileClip(sped_bgm).volumex(0.3); clips_to_close.append(bgm_clip)
-            if bgm_clip.duration < duration: bgm_clip = bgm_clip.loop(duration=duration)
-            else: bgm_clip = bgm_clip.subclip(0, duration)
-            clips_to_close.append(bgm_clip)
-            final_audio = CompositeAudioClip([audio_clip, bgm_clip]); clips_to_close.append(final_audio)
-        else: final_audio = audio_clip
-        final_video = _compose_layers(base_video, width, height, duration, workdir, captions_data, logo_path, logo_position, logo_width, logo_opacity, watermark_text, watermark_font, watermark_size, watermark_position, watermark_opacity, watermark_color).set_duration(duration).set_audio(final_audio)
-        clips_to_close.append(final_video)
-        output_path = os.path.join(workdir, "output.mp4")
-        final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", preset="ultrafast", temp_audiofile=os.path.join(workdir, "temp-audio.m4a"), remove_temp=True, logger=None)
-        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0: raise RuntimeError("MoviePy did not produce a non-empty MP4 output.")
-        verified = VideoFileClip(output_path)
-        try:
-            if verified.duration is None or not math.isfinite(float(verified.duration)) or float(verified.duration) <= 0: raise RuntimeError("The encoded MP4 has no valid video duration.")
-            if verified.audio is None or not verified.audio.duration: raise RuntimeError("The encoded MP4 has no valid audio stream duration.")
-        finally: verified.close()
-        response = FileResponse(output_path, media_type="video/mp4", filename="motivation_video.mp4", background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
-        response_ready = True
-        return response
-    except HTTPException: raise
+            each=duration/len(paths); elapsed=0; segments=[]
+            for i,path in enumerate(paths):
+                seg=duration-elapsed if i==len(paths)-1 else each; src=ImageClip(path).set_duration(seg); fit=_fit_to_canvas(src,width,height).set_duration(seg)
+                clips.extend([src,fit]); segments.append(fit); elapsed+=seg
+            base=concatenate_videoclips(segments,method="chain").set_duration(duration); clips.append(base)
+        bgm_clip=None
+        if bgm is not None and bgm.filename:
+            bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read())
+            sped_bgm=os.path.join(workdir,"sped-bgm.mp3"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); clips.append(bgm_clip)
+            bgm_clip=bgm_clip.loop(duration=duration) if bgm_clip.duration<duration else bgm_clip.subclip(0,duration); clips.append(bgm_clip)
+            final_audio=CompositeAudioClip([audio_clip,bgm_clip]); clips.append(final_audio)
+        else:final_audio=audio_clip
+        logo_path=None
+        if logo is not None and logo.filename:
+            logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
+        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color).set_duration(duration).set_audio(final_audio)
+        clips.append(final); output=os.path.join(workdir,"output.mp4")
+        final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None)
+        _verify_mp4(output,duration)
+        response=FileResponse(output,media_type="video/mp4",filename="motivation_video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
+    except HTTPException:raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Video generation failed: {exc}") from exc
+        print(f"Video generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Video generation failed. Please check the uploaded media and try again.") from exc
     finally:
-        for clip in reversed(clips_to_close):
-            try: clip.close()
-            except Exception: pass
-        if not response_ready: shutil.rmtree(workdir, ignore_errors=True)
+        for clip in reversed(clips):
+            try:clip.close()
+            except Exception:pass
+        if not ready:shutil.rmtree(workdir,ignore_errors=True)
+
+
+@api.post("/order-visuals")
+async def order_visuals(request:Request):
+    form=await request.form()
+    # Starlette returns UploadFile instances; duck-typing also supports compatible ASGI test clients.
+    images=[v for v in form.getlist("visuals") if hasattr(v,"filename") and v.filename]
+    if not images:images=[v for v in form.getlist("images") if hasattr(v,"filename") and v.filename]
+    if len(images)>10:raise HTTPException(status_code=422,detail="At most 10 images may be ordered.")
+    raw_duration=form.get("audio_duration") or form.get("duration"); context=str(form.get("context") or "")[:2000]
+    workdir=tempfile.mkdtemp(prefix="redcat-order-"); audio_clip=None
+    try:
+        try:duration=float(raw_duration) if raw_duration not in (None,"") else None
+        except (ValueError,TypeError):duration=None
+        audio=form.get("audio")
+        if hasattr(audio,"filename") and audio.filename:
+            audio_path=os.path.join(workdir,"audio"+_suffix(audio)); open(audio_path,"wb").write(await audio.read()); audio_clip=AudioFileClip(audio_path); duration=float(audio_clip.duration or 0)
+        if duration is None or not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="Provide a positive audio_duration or an audio file.")
+        paths=[]
+        for i,upload in enumerate(images):
+            path=os.path.join(workdir,f"image-{i}.img"); open(path,"wb").write(await upload.read()); _verify_image(path); paths.append(path)
+        order=list(range(len(paths))); client=_gemini_client()
+        if client is not None and paths:
+            try:
+                parts=[{"text":f"Order these images for a {duration:.2f}s timeline. Return JSON only {{\"indices\":[permutation of zero-based indices],\"duration_hints\":[seconds]}}. Match this context: {context or 'not specified'}. Each index once."}]
+                for i,path in enumerate(paths):
+                    with PIL.Image.open(path) as image:
+                        image.thumbnail((384,384)); buffer=io.BytesIO(); image.convert("RGB").save(buffer,"JPEG",quality=70)
+                        parts.extend([{"inline_data":{"mime_type":"image/jpeg","data":base64.b64encode(buffer.getvalue()).decode("ascii")}}, {"text":f"Image index {i}"}])
+                response=await run_in_threadpool(lambda:client.models.generate_content(model="gemini-2.0-flash",contents=parts)); data=_json_response(getattr(response,"text","") or "")
+                proposed=data.get("indices",[]) if isinstance(data,dict) else []
+                if isinstance(proposed,list) and len(proposed)==len(paths) and set(proposed)==set(range(len(paths))):order=proposed
+            except Exception as exc:print(f"Warning: visual ordering fell back to upload order ({type(exc).__name__}).",flush=True)
+        hints=[duration/len(paths)]*len(paths) if paths else []
+        return {"indices":order,"ordered_indices":order,"duration_hints":hints,"audio_duration":duration}
+    finally:
+        if audio_clip is not None:audio_clip.close()
+        shutil.rmtree(workdir,ignore_errors=True)
