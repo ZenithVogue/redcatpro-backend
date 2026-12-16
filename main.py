@@ -127,6 +127,53 @@ IDEA_FALLBACKS = [
     ("စတင်ဖို့ မနောက်ကျသေးကြောင်း သတိပေးချက်", "အခုစရင်တောင် သင့်ရဲ့ ပထမဆုံးခြေလှမ်း ဖြစ်နိုင်ပါတယ်။")]
 
 
+# Script styles are delivery guidance only; topic structure remains controlled by category.
+SCRIPT_STYLES = {
+    "humorous": {"label": "ဟာသနှော", "name": "Humorous", "tone": "ရယ်စရာ၊ ပေါ့ပါး၊ နားထောင်ရတာ ပျော်စရာကောင်းသော", "rules": "ဟာသ၊ နောက်ပြောင်မှု၊ ပေါ့ပါးသော ဥပမာများ ထည့်ပါ။ အလွန်အကျွံ မဟာသနှော။ နားထောင်သူ ပြုံးစေရုံ။", "avoid": "ငြိုငြင်စရာ၊ ကြောက်စရာ၊ နိုင်ငံရေး"},
+    "examples": {"label": "ဥပမာများ ပိုထည့်", "name": "More examples", "tone": "ရှင်းလင်းသော၊ သင်ကြားပေးသော၊ ဥပမာများသော", "rules": "ဥပမာ ၂–၄ ခု၊ ဖြစ်ရပ်တို၊ နှိုင်းယှဉ်ချက် ထည့်ပါ။ ဥပမာတစ်ခုစီကို စာကြောင်း ၁–၂ ကြောင်းဖြင့် ရှင်းပါ။", "avoid": "ဥပမာမပါဘဲ ရိုးရိုးရှင်းရှင်း ပြောခြင်း"},
+    "professional": {"label": "Professional", "name": "Professional", "tone": "သတင်းကြေညာသူ၊ ပုံပြင်ပြောသူ၊ ကျွမ်းကျင်သူဆန်သော", "rules": "တရားဝင်သော စကားလုံး၊ ရှင်းလင်းတဲ့ ဖွဲ့စည်းပုံ၊ ခိုင်မာသော အချက်အလက်၊ ယုံကြည်စိတ်ချရသော ဟန်။ 'ကျွန်တော်/ကျွန်မ' ကို သုံးနိုင်သည်။", "avoid": "ပေါ့ပါးသော စကားလုံး၊ ဟာသ၊ အတိုကောက်"},
+    "formal": {"label": "Formal (သူငယ်ချင်းအချင်းချင်း)", "name": "Formal (friendly/casual)", "tone": "ရင်းနှီးသော၊ ပေါ့ပါးသော၊ သူငယ်ချင်းနှင့် စကားပြောသလို", "rules": "'မင်း' ကို သုံးပါ။ စကားပြောဟန်၊ တိုတိုရှင်းရှင်း။ ရင်းနှီးသော စကားလုံးများ။ နေ့စဉ်ဘဝ ဥပမာ။", "avoid": "တရားဝင်သော စကားလုံး၊ သတင်းဟန်၊ ရှည်လျားသော စာကြောင်း"},
+}
+CATEGORY_GUIDANCE = {
+    "motivation": {"tone": "လက်တွေ့ကျပြီး အားပေးသော", "hooks": "လက်ရှိအခက်အခဲ သို့မဟုတ် မျှော်လင့်မထားသော အမှန်တရားဖြင့် စတင်ပါ။", "structure": "ပြဿနာ → နားလည်မှု/နည်းလမ်း → လုပ်နိုင်သော နောက်တစ်ဆင့်။", "avoid": "အာမခံချက်မရှိသော အောင်မြင်မှုကတိ၊ အပြစ်တင်ခြင်း။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "business": {"tone": "လက်တွေ့ကျ၊ ယုံကြည်ရပြီး အချက်အလက်အခြေပြု", "hooks": "လုပ်ငန်းပြဿနာ၊ ဖောက်သည်လိုအပ်ချက် သို့မဟုတ် ရှောင်သင့်သည့် အမှားကို ဖော်ပြပါ။", "structure": "ပြဿနာ → စီးပွားရေးဆိုင်ရာ အမြင် → လက်တွေ့လုပ်ဆောင်ချက်။", "avoid": "မထောက်ခံနိုင်သော ဝင်ငွေ/အမြတ်ကတိ၊ အချက်အလက်တီထွင်ခြင်း။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "health": {"tone": "ရှင်းလင်း၊ စာနာနားလည်ပြီး သတိထားသော", "hooks": "ကျန်းမာရေးအလေ့အကျင့် သို့မဟုတ် မကြာခဏမေးသော မေးခွန်းဖြင့် စတင်ပါ။", "structure": "အထွေထွေသိမှတ်ဖွယ် → ဘေးကင်းသော လက်တွေ့အကြံပြုချက် → လိုအပ်ပါက ကျွမ်းကျင်သူနှင့် တိုင်ပင်ရန်။", "avoid": "ရောဂါရှာဖွေခြင်း၊ ကုသမှုညွှန်ကြားခြင်း၊ အာမခံချက်။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "beauty": {"tone": "ဖော်ရွေ၊ အသုံးဝင်ပြီး အားလုံးပါဝင်နိုင်သော", "hooks": "အသားအရေ/အလှအပဆိုင်ရာ မေးခွန်း သို့မဟုတ် အယူအဆမှားဖြင့် စတင်ပါ။", "structure": "လိုအပ်ချက် → ဘေးကင်းသော အကြံပြုချက်/ဥပမာ → အတိုချုံးသတိပြုရန်။", "avoid": "ကိုယ်ခန္ဓာအရှက်ခွဲမှု၊ မသက်သေပြထားသော ဆေးဘက်ဆိုင်ရာကတိ။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "food": {"tone": "အာရုံခံစားမှုရှိ၊ ရင်းနှီးပြီး အသုံးဝင်သော", "hooks": "အရသာ၊ ပါဝင်ပစ္စည်း သို့မဟုတ် စားသောက်မှုဆိုင်ရာ စိတ်ဝင်စားဖွယ်အချက်ဖြင့် စတင်ပါ။", "structure": "အစားအစာ/နည်းလမ်း → အချက်အလက် သို့မဟုတ် အဆင့်များ → အရသာရှိသော အနှစ်ချုပ်။", "avoid": "မမှန်ကန်သော အာဟာရအဆို၊ မဖော်ပြထားသော ပါဝင်ပစ္စည်းများ။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "history": {"tone": "စိတ်ဝင်စားဖွယ်၊ တိကျပြီး အချိန်ကာလကို လေးစားသော", "hooks": "အံ့သြဖွယ်ဖြစ်ရပ်၊ လူပုဂ္ဂိုလ် သို့မဟုတ် သမိုင်းမေးခွန်းဖြင့် စတင်ပါ။", "structure": "နောက်ခံ → ဖြစ်ရပ်/အထောက်အထား → အကျိုးဆက်နှင့် ယနေ့ဆက်စပ်မှု။", "avoid": "အတည်မပြုနိုင်သော အချက်အလက်၊ အချိန်ကာလများ ရောထွေးခြင်း။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+    "story": {"tone": "စိတ်ဝင်စားဖွယ်၊ သဘာဝကျပြီး စာနာမှုရှိသော", "hooks": "ဇာတ်ကောင် သို့မဟုတ် ထူးခြားသောအခြေအနေဖြင့် စတင်ပါ။", "structure": "အစ → ဖွံ့ဖြိုးမှု/ပဋိပက္ခ → ဖြေရှင်းချက်/သင်ခန်းစာ။", "avoid": "အကြောင်းမဲ့အဆုံးသတ်၊ ဆက်စပ်မှုမရှိသော အဖြစ်အပျက်များ။", "style_rules": "ဇာတ်လမ်းဖွဲ့စည်းပုံကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ။"},
+}
+
+
+def _category_guidance(category):
+    key = str(category or "").strip().lower()
+    return CATEGORY_GUIDANCE.get(key, {"tone": "အသုံးဝင်၊ တိကျပြီး စကားပြောရန်သင့်လျော်သော", "hooks": "ပေးထားသော အကြောင်းအရာနှင့် ကိုက်ညီသည့် မေးခွန်း သို့မဟုတ် အချက်ဖြင့် စတင်ပါ။", "structure": "အဓိကအချက် → ရှင်းလင်းချက်/ဥပမာ → လက်တွေ့သုံးနိုင်သော အနှစ်ချုပ်။", "avoid": "မသက်သေပြထားသော အဆိုများ၊ ခေါင်းစဉ်နှင့်မသက်ဆိုင်သော အကြောင်းအရာ။", "style_rules": "အကြောင်းအရာကို ထိန်းပြီး ရွေးထားသော delivery style ကို လိုက်နာပါ."})
+
+
+def _resolve_script_style(requested, category, duration):
+    requested = str(requested or "auto").strip().lower()
+    if requested in SCRIPT_STYLES:
+        return requested
+    if requested not in {"", "auto"}:
+        # Unknown values never make generation fail; use the safe established default.
+        return "professional"
+    key = str(category or "").strip().lower()
+    seconds = _duration_seconds(duration)
+    if key == "story":
+        return "examples" if seconds >= 180 else "professional"
+    if key in {"motivation", "beauty", "food"}:
+        return "humorous" if seconds <= 60 else "examples"
+    if key == "business":
+        return "professional"
+    if key in {"health", "history"}:
+        return "examples" if seconds >= 180 else "professional"
+    return "formal" if seconds <= 60 else "professional"
+
+
+def _style_metadata(style_id):
+    return {"id": style_id, "name": SCRIPT_STYLES[style_id]["name"], "label": SCRIPT_STYLES[style_id]["label"]}
+
+
 def _create_auto_placeholder_images(workdir, width, height):
     palette = [(25,31,74),(93,35,111),(17,105,115),(157,64,52),(35,81,124),(112,84,34),(57,45,105),(19,111,83)]
     rng, paths = random.SystemRandom(), []
@@ -428,30 +475,34 @@ async def transcribe_audio(audio:UploadFile=File(...), assemblyai_api_key:Option
 @api.post("/generate-ideas")
 async def generate_ideas(request:Request):
     f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]; language=str(f.get("language") or "my")
-    prompt=("Return valid JSON only: {\"ideas\":[{\"id\":1,\"title\":\"...\",\"hook\":\"...\"}]}. Generate exactly 10 concise, engaging, useful Burmese video headlines. " f"Category: {category}; duration: {duration}; preferred language: {language}. Diversify ideas and keep them suitable for narration.")
+    style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
+    guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
+    prompt=("Return valid JSON only: {\"ideas\":[{\"id\":1,\"title\":\"...\",\"hook\":\"...\"}]}. Generate exactly 10 concise, engaging, useful video headlines in the preferred language. " f"Category/topic: {category}; category guidance: tone={guidance['tone']}; hook patterns={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; category style rules={guidance['style_rules']}. Duration: {duration}; preferred language: {language}. Delivery style: {style_block['name']}; tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. The selected delivery style controls voice and overrides any conflicting category tone, while category structure and hooks remain in control. Make all 10 idea titles reflect the delivery style.")
     try:
         data=_json_response(await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)); raw=data.get("ideas") if isinstance(data,dict) else None; ideas=[]
         if isinstance(raw,list):
             for i,item in enumerate(raw[:10]):
                 if isinstance(item,dict) and str(item.get("title","")).strip():ideas.append({"id":item.get("id",i+1),"title":str(item["title"]).strip(),"hook":str(item.get("hook","")).strip()})
         if len(ideas)!=10:raise ValueError("Gemini response did not contain 10 ideas")
-        return {"ideas":ideas}
+        return {"ideas":ideas,"style":style,"script_style":_style_metadata(style)}
     except Exception as exc:
         print(f"Warning: ideas fell back locally ({type(exc).__name__}).",flush=True)
-        return {"ideas":[{"id":i+1,"title":t,"hook":h} for i,(t,h) in enumerate(IDEA_FALLBACKS)]}
+        return {"ideas":[{"id":i+1,"title":t,"hook":h} for i,(t,h) in enumerate(IDEA_FALLBACKS)],"style":style,"script_style":_style_metadata(style)}
 
 
 @api.post("/generate-script")
 async def generate_script(request:Request):
-    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
+    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
     if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
-    chars=max(50,int(_duration_seconds(duration)*2.5)); prompt=(f"Write useful, engaging Burmese narration for title {title!r} in category {category!r}. Duration {duration}, about {chars} Burmese characters (2.5 characters per second). Return only spoken script, no title or markdown.")
+    style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
+    guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
+    chars=max(50,int(_duration_seconds(duration)*2.5)); prompt=(f"Write useful, engaging narration for title {title!r} in category/topic {category!r}. Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Duration {duration}, about {chars} Burmese characters (2.5 characters per second). Delivery style ({style_block['name']}): tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. Delivery style controls the voice and overrides conflicting category tone, while category structure and hooks remain in control. Return only plain spoken script text: no title, markdown, headings, or style labels.")
     try:
         text=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)
         if len(text)<20:raise ValueError("script too short")
-        return {"script":text}
+        return {"script":text,"style":style,"script_style":_style_metadata(style)}
     except Exception as exc:
-        print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title)}
+        print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title),"style":style,"script_style":_style_metadata(style)}
 
 
 def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None):
@@ -483,7 +534,7 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form("")):
+async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
     selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
@@ -496,11 +547,14 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         if len(text)>5000:raise HTTPException(status_code=413,detail="Script must be 5,000 characters or fewer.")
         script=text
     else:
-        # Use the script the creator reviewed when supplied; otherwise create one from the category.
+        # Style applies only to category-generated narration; user-authored scripts are untouched.
+        resolved_style=_resolve_script_style(script_style or style, text, duration)
         script=script.strip()[:5000]
         if not script:
             try:
-                script=await run_in_threadpool(_gemini_text,"Write an engaging, useful Burmese narration for category " + text + f". Target duration {duration}, roughly 2.5 characters per second. Return only the spoken script.",request_key=gemini_api_key)
+                guidance=_category_guidance(text); style_block=SCRIPT_STYLES[resolved_style]
+                prompt=(f"Write an engaging, useful Burmese narration for category/topic {text!r}. Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Target duration {duration}, roughly 2.5 characters per second. Delivery style ({style_block['name']}): tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. Delivery style controls the voice and overrides conflicting category tone, while category structure and hooks remain in control. Return only plain spoken script text: no title, markdown, headings, or style labels.")
+                script=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_api_key)
                 if len(script)<20:raise ValueError("short script")
             except Exception as exc:
                 print(f"Warning: Auto Studio script fallback ({type(exc).__name__}).",flush=True); script=_local_script(text)
@@ -519,7 +573,10 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+Path(logo.filename).suffix); open(logo_path,"wb").write(await logo.read())
         await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color)
-        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
+        response_headers={}
+        if selected_mode=="category":
+            response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
+        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",headers=response_headers,background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
     except HTTPException:raise
     except Exception as exc:
         print(f"Auto-Studio generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Auto-Studio could not create the video. Please try again.") from exc
