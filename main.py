@@ -1,6 +1,9 @@
 import asyncio
 import base64
 import io
+import logging
+import re
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -37,6 +40,11 @@ api = FastAPI()
 app = CORSMiddleware(app=api, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 _GEMINI_WARNED = False
 _FONT_WARNINGS = set()
+_RECEIPT_MAX_BYTES = 10 * 1024 * 1024
+_RECEIPT_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+RECEIPTS_DIR = Path(os.environ.get("RECEIPTS_DIR", "./receipts")).expanduser()
+RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
+_payment_logger = logging.getLogger("redcat.payment")
 
 
 def _gemini_client(request_key=None):
@@ -87,6 +95,38 @@ def _fit_to_canvas(clip, width, height):
 @api.get("/")
 def read_root():
     return {"status": "Red Cat Pro Backend is Running!"}
+
+
+@api.post("/submit-payment-receipt")
+async def submit_payment_receipt(
+    plan_id: str = Form(...),
+    amount_mmk: float = Form(...),
+    method: str = Form(...),
+    receipt: UploadFile = File(...),
+    reference: Optional[str] = Form(None),
+):
+    if method not in {"kpay", "wavepay"}:
+        raise HTTPException(status_code=422, detail="Payment method must be kpay or wavepay.")
+    if not plan_id.strip() or amount_mmk <= 0:
+        raise HTTPException(status_code=422, detail="A valid plan and MMK amount are required.")
+    suffix = _RECEIPT_TYPES.get((receipt.content_type or "").lower())
+    if suffix is None:
+        raise HTTPException(status_code=422, detail="Receipt must be a PNG, JPG, or WebP image.")
+    data = await receipt.read(_RECEIPT_MAX_BYTES + 1)
+    if len(data) > _RECEIPT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Receipt must be 10 MB or smaller.")
+    now = datetime.now(timezone.utc)
+    supplied = re.sub(r"[^A-Za-z0-9_-]", "", str(reference or ""))[:48]
+    ref = supplied or f"RC-{int(now.timestamp() * 1000)}"
+    stem = f"{ref}-{now.strftime('%Y%m%dT%H%M%S%fZ')}"
+    target = RECEIPTS_DIR / f"{stem}{suffix}"
+    counter = 1
+    while target.exists():
+        target = RECEIPTS_DIR / f"{stem}-{counter}{suffix}"
+        counter += 1
+    target.write_bytes(data)
+    _payment_logger.info("Payment receipt received: reference=%s method=%s", ref, method)
+    return {"ok": True, "reference": ref, "status": "pending"}
 
 
 @api.post("/tts")

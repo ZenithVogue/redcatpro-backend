@@ -53,3 +53,9 @@
 - Rebuilt the frontend API Keys page from a shared provider configuration with independent visible key inputs, status, show/hide controls, save/test/clear actions, purpose badges, and official help links for Google Gemini and AssemblyAI.
 - Stored both optional provider keys together in `redcat.apiKeys` without overwriting the other provider; saved keys are masked to the final four characters in the UI and automatically attached to matching requests.
 - Added AssemblyAI key resolution from request field, `X-AssemblyAI-Key`, or `ASSEMBLYAI_API_KEY`, provider-aware verification, and `/transcribe-audio` with a safe `no_key` skip response.
+
+## Payment receipt submission
+
+- Added `POST /submit-payment-receipt` for KPay/WavePay receipt review submissions.
+- Added image type and 10 MB validation, safe timestamped storage under `RECEIPTS_DIR`, pending status responses, and non-sensitive logging.
+- Added receipt storage ignore rules and merchant QR asset documentation.
