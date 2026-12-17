@@ -11,6 +11,8 @@ import random
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.request
 import warnings
 from pathlib import Path
 from typing import Optional
@@ -45,6 +47,9 @@ _RECEIPT_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".web
 RECEIPTS_DIR = Path(os.environ.get("RECEIPTS_DIR", "./receipts")).expanduser()
 RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
 _payment_logger = logging.getLogger("redcat.payment")
+if not os.environ.get("GEMINI_API_KEY", "").strip():
+    print("Info: Gemini environment key is not configured; request keys may be used, otherwise local fallbacks remain available.", flush=True)
+    _GEMINI_WARNED = True
 
 
 def _gemini_client(request_key=None):
@@ -394,7 +399,7 @@ def _local_script(category,title=""):
 
 def _request_gemini_key(request, fields=None):
     fields = fields or {}
-    return str(fields.get("gemini_api_key") or request.headers.get("X-Gemini-Key") or "").strip()
+    return str(fields.get("gemini_api_key") or request.headers.get("X-Gemini-Key") or "").strip()[:512]
 
 
 def _request_assemblyai_key(request, fields=None):
@@ -411,6 +416,36 @@ def _friendly_gemini_reason(exc):
     if any(token in text for token in ("timeout", "timed out", "network", "connection")):
         return "Gemini could not be reached. Please try again."
     return "Gemini could not verify this key. Please check it and try again."
+
+
+class _NoGeminiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _verify_gemini_api_key(api_key):
+    key = str(api_key or "").strip()
+    if not key:
+        return {"ok": False, "reason": "No Gemini API key was provided."}
+    request = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        headers={"x-goog-api-key": key},
+        method="GET",
+    )
+    try:
+        opener = urllib.request.build_opener(_NoGeminiRedirectHandler)
+        with opener.open(request, timeout=8) as response:
+            if 200 <= int(response.status) < 300:
+                return {"ok": True}
+            return {"ok": False, "reason": "Gemini could not verify this key. Check the key and try again."}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            return {"ok": False, "reason": "Gemini rate limit or quota reached. Try again later."}
+        if exc.code in {400, 401, 403}:
+            return {"ok": False, "reason": "Invalid key or Gemini API access is not enabled for it."}
+        return {"ok": False, "reason": "Gemini could not verify this key right now. Try again later."}
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return {"ok": False, "reason": "Could not reach Gemini. Check your connection and try again."}
 
 
 async def _request_fields(request):
@@ -448,18 +483,7 @@ async def verify_api_key(request:Request):
     key = _request_gemini_key(request, fields)
     if not key:
         return {"ok": False, "reason": "No Gemini API key was provided."}
-    try:
-        client = _gemini_client(key)
-        if client is None:
-            return {"ok": False, "reason": "Gemini verification is unavailable on this server."}
-        await run_in_threadpool(lambda: client.models.generate_content(
-            model="gemini-2.0-flash",
-            contents="Reply with one word: OK",
-            config={"max_output_tokens": 1},
-        ))
-        return {"ok": True}
-    except Exception as exc:
-        return {"ok": False, "reason": _friendly_gemini_reason(exc)}
+    return await run_in_threadpool(_verify_gemini_api_key, key)
 
 
 @api.post("/transcribe-audio")

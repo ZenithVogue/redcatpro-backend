@@ -59,3 +59,18 @@
 - Added `POST /submit-payment-receipt` for KPay/WavePay receipt review submissions.
 - Added image type and 10 MB validation, safe timestamped storage under `RECEIPTS_DIR`, pending status responses, and non-sensitive logging.
 - Added receipt storage ignore rules and merchant QR asset documentation.
+
+
+## Gemini key verification hardening
+
+- Bounded request-supplied Gemini API keys to 512 characters and retained request-key-over-environment-key precedence for supported AI endpoints, with local fallbacks when no key is available.
+- Replaced billable content-generation verification with a read-only Gemini models-list GET; the key is sent only in `x-goog-api-key`, the request times out after 8 seconds, and redirects are disabled to prevent credential forwarding.
+- Emit one informational startup notice when `GEMINI_API_KEY` is not configured; key values are not logged or returned in verification errors.
+
+### Verification regression checklist
+
+- [ ] Request Gemini key overrides the environment key; an absent/empty request key falls back to the environment key, then local behavior.
+- [ ] Overlong request keys are rejected/bounded and no key appears in logs, URLs, or response bodies.
+- [ ] Mocked Gemini models-list success returns `{ok: true}`; 400/401/403, 429, and network failures return safe, non-secret reasons.
+- [ ] Verification uses `x-goog-api-key`, an 8-second timeout, and does not follow redirects or invoke content generation.
+- [ ] Provider-aware AssemblyAI verification/transcription and all existing API routes remain available.
