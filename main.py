@@ -1,4 +1,7 @@
 import asyncio
+import secrets
+import urllib.parse
+from datetime import timedelta
 import base64
 import io
 import logging
@@ -25,7 +28,7 @@ import httpx
 import edge_tts
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, RedirectResponse
 from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip, VideoFileClip, concatenate_videoclips
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -39,6 +42,38 @@ except ImportError:  # pragma: no cover - deployment-dependent
     genai = None
 
 api = FastAPI()
+GOOGLE_OAUTH_STATES: dict[str, datetime] = {}
+
+def _google_configured() -> bool:
+    return bool(os.getenv("GOOGLE_CLIENT_ID", "").strip() and os.getenv("GOOGLE_CLIENT_SECRET", "").strip() and os.getenv("GOOGLE_REDIRECT_URI", "").strip())
+
+@api.get("/auth/google/login")
+def google_login():
+    if not _google_configured(): raise HTTPException(status_code=503, detail="Google sign-in is not configured on this server.")
+    state=secrets.token_urlsafe(32); GOOGLE_OAUTH_STATES[state]=datetime.now(timezone.utc)
+    query=urllib.parse.urlencode({"client_id":os.getenv("GOOGLE_CLIENT_ID",""),"redirect_uri":os.getenv("GOOGLE_REDIRECT_URI",""),"response_type":"code","scope":"openid email profile","state":state,"access_type":"offline","prompt":"select_account"})
+    return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{query}")
+
+@api.get("/auth/google/callback")
+async def google_callback(code: str = "", state: str = "", error: str = ""):
+    if not _google_configured(): raise HTTPException(status_code=503, detail="Google sign-in is not configured on this server.")
+    issued=GOOGLE_OAUTH_STATES.pop(state, None)
+    if error or not code or not issued or datetime.now(timezone.utc)-issued > timedelta(minutes=10): raise HTTPException(status_code=400, detail="Invalid or expired Google sign-in state.")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token=(await client.post("https://oauth2.googleapis.com/token",data={"code":code,"client_id":os.getenv("GOOGLE_CLIENT_ID",""),"client_secret":os.getenv("GOOGLE_CLIENT_SECRET",""),"redirect_uri":os.getenv("GOOGLE_REDIRECT_URI",""),"grant_type":"authorization_code"})).json()
+            access_token=token.get("access_token")
+            if not access_token: raise ValueError("missing token")
+            profile=(await client.get("https://www.googleapis.com/oauth2/v3/userinfo",headers={"Authorization":f"Bearer {access_token}"})).json()
+        user={"email":str(profile.get("email","")),"name":str(profile.get("name","")),"picture":str(profile.get("picture",""))}
+        redirect=os.getenv("FRONTEND_AUTH_SUCCESS_URL","").strip()
+        if redirect:
+            return RedirectResponse(redirect+("&" if "?" in redirect else "?")+urllib.parse.urlencode({"auth":"google","email":user["email"],"name":user["name"]}))
+        return {"authenticated":True,"provider":"google","user":user}
+    except HTTPException: raise
+    except Exception as exc:
+        print(f"Google OAuth exchange failed ({type(exc).__name__}).",flush=True)
+        raise HTTPException(status_code=502, detail="Google sign-in could not be completed. Please try again.") from exc
 app = CORSMiddleware(app=api, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 _GEMINI_WARNED = False
 _FONT_WARNINGS = set()
@@ -298,7 +333,7 @@ def _caption_clips(raw,width,height,duration,workdir):
             probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=stroke)
             tw,th=max(1,bbox[2]-bbox[0]),max(1,bbox[3]-bbox[1]); px=max(0,min(60,int(float(item.get("box_pad_x",12))))); py=max(0,min(60,int(float(item.get("box_pad_y",6)))))
             bw,bh=min(width,tw+2*px),min(height,th+2*py); pos=item.get("position") if isinstance(item.get("position"),dict) else {}
-            x,y=pos.get("x"),(pos.get("y"))
+            x,y=item.get("x",pos.get("x")),item.get("y",pos.get("y"))
             if x is None:x=(width-bw)/2
             elif 0<=float(x)<=1:x=float(x)*width
             if y is None:y=height-bh-max(12,int(height*.08))
