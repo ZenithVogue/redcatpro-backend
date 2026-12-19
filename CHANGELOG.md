@@ -9,3 +9,7 @@
 - Added pinned `httpx`, OAuth environment examples, and backend ignore rules.
 - Judgment call: OAuth state is process-memory based for this single-instance/simple integration; production multi-instance deployment should move state to a shared store.
 - Judgment call: Google callback returns a frontend redirect only when `FRONTEND_AUTH_SUCCESS_URL` is configured; otherwise it returns a safe JSON user payload for integration testing.
+
+## 2026-12-19 — Studio overlay compatibility
+- Added optional `logo_corner_radius` form support to `/generate` and `/generate-auto`, defaulting to zero for backward compatibility.
+- Applied rounded alpha masks during logo composition when requested; existing watermark, caption, routing, and API contracts remain unchanged.

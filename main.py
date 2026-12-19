@@ -373,10 +373,12 @@ def _text_watermark_clip(text,position,width,height,duration,workdir,font_name="
     path=os.path.join(workdir,"watermark-text.png"); overlay.save(path,"PNG"); return ImageClip(path).set_duration(duration)
 
 
-def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff"):
+def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
     # Required z-order: base video < captions < logo < watermark.
     layers=[base]; layers.extend(_caption_clips(captions_data,width,height,duration,workdir))
     if logo_path:
+        if int(logo_corner_radius or 0) > 0:
+            src=PIL.Image.open(logo_path).convert("RGBA"); radius=max(0,min(500,int(logo_corner_radius))); mask=PIL.Image.new("L",src.size,0); PIL.ImageDraw.Draw(mask).rounded_rectangle((0,0,src.width,src.height),radius=radius,fill=255); src.putalpha(mask); rounded_path=os.path.join(workdir,"logo-rounded.png"); src.save(rounded_path,"PNG"); logo_path=rounded_path
         clip=ImageClip(logo_path); desired=max(20,min(500,int(logo_width),width-24)); scale=min(desired/max(1,clip.w),(height-24)/max(1,clip.h))
         clip=clip.resize(max(.01,scale)).set_duration(duration).set_opacity(_opacity(logo_opacity,1))
         clip=clip.set_position(lambda t:_position_for(logo_position,width,height,clip)); layers.append(clip)
@@ -397,7 +399,7 @@ def _verify_mp4(path,expected_duration):
     finally:clip.close()
 
 
-def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff"):
+def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
     """Render stills and overlays; Idea titles are UI-only and never rendered in the export."""
     if not image_paths:raise ValueError("At least one visual is required")
     width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720)); opened=[]
@@ -410,7 +412,7 @@ def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.
             segment=duration-elapsed if i==len(image_paths)-1 else each
             src=ImageClip(path).set_duration(segment); fitted=_fit_to_canvas(src,width,height).set_duration(segment); opened.extend([src,fitted]); segments.append(fitted); elapsed+=segment
         track=concatenate_videoclips(segments,method="chain").set_duration(duration)
-        final=_compose_layers(track,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color).set_audio(audio)
+        final=_compose_layers(track,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_audio(audio)
         opened.extend([track,final]); final.write_videofile(output_path,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"auto-temp.m4a"),remove_temp=True,logger=None)
         _verify_mp4(output_path,duration); return duration
     finally:
@@ -633,14 +635,14 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
+async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
     selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
     if ratio not in {"16-9","9-16","1-1"}:raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
-    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     if not text:raise HTTPException(status_code=400,detail="Script or category must not be empty.")
     if selected_mode=="script":
         if len(text)>5000:raise HTTPException(status_code=413,detail="Script must be 5,000 characters or fewer.")
@@ -671,7 +673,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         logo_path=None
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+Path(logo.filename).suffix); open(logo_path,"wb").write(await logo.read())
-        await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color)
+        await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius)
         response_headers={}
         if selected_mode=="category":
             response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
@@ -699,7 +701,7 @@ def _verify_image(path):
 
 
 @api.post("/generate")
-def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),speed:float=Form(1.0)):
+def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),speed:float=Form(1.0)):
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
     audio_segments=[item for item in (audios or []) if item is not None and item.filename]
@@ -716,7 +718,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         except (TypeError,ValueError): raise HTTPException(status_code=422,detail="Invalid audio override.")
         if not 0<=index<len(audio_segments) or not 0<=item_volume<=2 or not .5<=item_speed<=2 or not math.isfinite(item_volume) or not math.isfinite(item_speed): raise HTTPException(status_code=422,detail="Invalid audio override range.")
         override_map[index]=(item_volume,item_speed)
-    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     # visuals is the opt-in multi-image field and wins whenever supplied.
     selected=[v for v in (visuals or []) if v is not None and v.filename]
     if selected:
@@ -781,7 +783,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         logo_path=None
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
-        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color).set_duration(duration).set_audio(final_audio)
+        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_duration(duration).set_audio(final_audio)
         clips.append(final); output=os.path.join(workdir,"output.mp4")
         final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None)
         _verify_mp4(output,duration)
