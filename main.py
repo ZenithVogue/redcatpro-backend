@@ -624,7 +624,9 @@ async def generate_script(request:Request):
 
 
 def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None):
-    client=_gemini_client(request_key)
+    # Auto Studio image generation is server-configured. Never accept or log a
+    # client-provided Gemini key for this workflow.
+    client=_gemini_client()
     if client is None:return []
     count=max(4,min(8,int(math.ceil(max(1,duration)/10))))
     try:
@@ -672,7 +674,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
             try:
                 guidance=_category_guidance(text); style_block=SCRIPT_STYLES[resolved_style]
                 prompt=(f"Write an engaging, useful Burmese narration for category/topic {text!r}. Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Target duration {duration}, roughly 2.5 characters per second. Delivery style ({style_block['name']}): tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. Delivery style controls the voice and overrides conflicting category tone, while category structure and hooks remain in control. Return only plain spoken script text: no title, markdown, headings, or style labels.")
-                script=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_api_key)
+                script=await run_in_threadpool(_gemini_text,prompt)
                 if len(script)<20:raise ValueError("short script")
             except Exception as exc:
                 print(f"Warning: Auto Studio script fallback ({type(exc).__name__}).",flush=True); script=_local_script(text)
@@ -718,7 +720,12 @@ def _verify_image(path):
 
 
 @api.post("/generate")
-def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),speed:float=Form(1.0)):
+def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),commentary_mode:str=Form("auto"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),speed:float=Form(1.0)):
+    commentary_mode = str(commentary_mode or "auto").strip().lower()
+    if commentary_mode not in {"auto", "original"}:
+        raise HTTPException(status_code=422, detail="commentary_mode must be auto or original.")
+    if ratio not in {"16-9", "9-16", "1-1"}:
+        raise HTTPException(status_code=422, detail="Ratio must be 16-9, 9-16, or 1-1.")
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
     audio_segments=[item for item in (audios or []) if item is not None and item.filename]
@@ -780,6 +787,9 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
             if not is_video: _verify_image(path)
             paths.append(path); media_types.append(is_video)
         width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720))
+        if commentary_mode == "original":
+            if len(paths) != 1 or not media_types[0]:
+                raise HTTPException(status_code=422, detail="Original commentary mode requires one uploaded video.")
         each=duration/len(paths); elapsed=0; segments=[]
         for i,path in enumerate(paths):
             seg=duration-elapsed if i==len(paths)-1 else each
