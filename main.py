@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import secrets
 import urllib.parse
 from datetime import timedelta
@@ -14,6 +15,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import warnings
@@ -29,7 +31,7 @@ import httpx
 import edge_tts
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, RedirectResponse
+from fastapi.responses import FileResponse, Response, RedirectResponse, JSONResponse
 from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip, VideoFileClip, concatenate_videoclips
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -43,6 +45,22 @@ except ImportError:  # pragma: no cover - deployment-dependent
     genai = None
 
 api = FastAPI()
+
+
+def _log_step(scope, step, started):
+    print(f"[{scope}] {step}: {time.monotonic() - started:.2f}s", flush=True)
+
+
+def _render_dimensions(ratio):
+    return {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}.get(ratio, (1280, 720))
+
+
+def _duration_guard(duration, scope="/generate"):
+    if duration > 180:
+        print(f"WARNING {scope}: requested duration {duration:.1f}s exceeds the 180s Render safety limit", flush=True)
+        raise HTTPException(status_code=413, detail="Render duration is too long for the free Render tier. Please use a video shorter than 3 minutes.")
+
+
 GOOGLE_OAUTH_STATES: dict[str, datetime] = {}
 
 def _google_configured() -> bool:
@@ -136,6 +154,11 @@ def _fit_to_canvas(clip, width, height):
 @api.get("/")
 def read_root():
     return {"status": "Red Cat Pro Backend is Running!"}
+
+
+@api.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @api.post("/submit-payment-receipt")
@@ -277,7 +300,7 @@ def _atempo_audio(input_path, output_path, speed, volume=1.0):
     if not math.isfinite(speed) or not .5<=speed<=2: raise ValueError("Speed must be between 0.5 and 2.0.")
     suffix=Path(output_path).suffix.lower()
     codec=["-c:a","pcm_s16le"] if suffix==".wav" else ["-c:a","libmp3lame"]
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-map","0:a:0","-af",f"atempo={speed:.8g},volume={float(volume):.8g}","-vn","-ar","44100","-ac","2",*codec,output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-threads","1","-i",input_path,"-map","0:a:0","-af",f"atempo={speed:.8g},volume={float(volume):.8g}","-vn","-ar","44100","-ac","2",*codec,output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     return output_path
 
 
@@ -333,31 +356,24 @@ def _caption_clips(raw,width,height,duration,workdir):
             if not math.isfinite(start) or not math.isfinite(end) or end<=start: continue
             text=str(item["text"]).strip(); size=max(1,min(1000,int(float(item.get("font_size",item.get("size",18))))))
             font=_font_for_size(size,item.get("font_family",item.get("font","NotoSansMyanmar-Bold")),text); stroke=max(0,min(100,int(float(item.get("outline_width",item.get("outlineWidth",2))))))
-            probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=stroke)
+            probe_image=PIL.Image.new("RGBA",(1,1)); probe=PIL.ImageDraw.Draw(probe_image); bbox=probe.textbbox((0,0),text,font=font,stroke_width=stroke); probe_image.close(); del probe_image,probe; gc.collect()
             tw,th=max(1,bbox[2]-bbox[0]),max(1,bbox[3]-bbox[1]); px=max(0,min(width//2,int(float(item.get("box_pad_x",12))))); py=max(0,min(height//2,int(float(item.get("box_pad_y",6)))))
             bw,bh=min(width,tw+2*px),min(height,th+2*py); pos=item.get("position") if isinstance(item.get("position"),dict) else {}
-            x_pct=item.get("xPct",pos.get("xPct")); y_pct=item.get("yPct",pos.get("yPct"))
             preset_points={"top-left":(.05,.10),"top-center":(.50,.10),"top-right":(.95,.10),"middle-left":(.05,.50),"center":(.50,.50),"middle-right":(.95,.50),"bottom-left":(.05,.90),"bottom-center":(.50,.90),"bottom-right":(.95,.90)}
             preset_point=preset_points.get(str(item.get("preset",pos.get("preset",""))))
+            x_pct=item.get("xPct",pos.get("xPct")); y_pct=item.get("yPct",pos.get("yPct"))
             if x_pct is None and y_pct is None and preset_point: x_pct,y_pct=preset_point
             if x_pct is not None or y_pct is not None:
-                center_x=width*max(0.0,min(1.0,float(.5 if x_pct is None else x_pct)))
-                center_y=height*max(0.0,min(1.0,float(.9 if y_pct is None else y_pct)))
-                x=center_x-bw/2; y=center_y-bh/2
+                center_x=width*max(0.0,min(1.0,float(.5 if x_pct is None else x_pct))); center_y=height*max(0.0,min(1.0,float(.9 if y_pct is None else y_pct))); x=center_x-bw/2; y=center_y-bh/2
             else:
-                # Legacy x/y are top-left coordinates; new xPct/yPct are centered anchors.
-                x,y=item.get("x",pos.get("x")),item.get("y",pos.get("y"))
-                if x is None:x=(width-bw)/2
-                elif 0<=float(x)<=1:x=float(x)*width
-                if y is None:y=height-bh-max(12,int(height*.08))
-                elif 0<=float(y)<=1:y=float(y)*height
+                x,y=item.get("x",pos.get("x")),item.get("y",pos.get("y")); x=(width-bw)/2 if x is None else (float(x)*width if 0<=float(x)<=1 else x); y=height-bh-max(12,int(height*.08)) if y is None else (float(y)*height if 0<=float(y)<=1 else y)
             x=int(max(0,min(width-bw,float(x)))); y=int(max(0,min(height-bh,float(y))))
-            image=PIL.Image.new("RGBA",(width,height),(0,0,0,0)); draw=PIL.ImageDraw.Draw(image)
+            image=PIL.Image.new("RGBA",(bw,bh),(0,0,0,0)); draw=PIL.ImageDraw.Draw(image)
             if bool(item.get("bg_enabled",item.get("enabled",False))):
-                bg=_color(item.get("bg_color"),"#000000")[:7]; alpha=round(_opacity(item.get("bg_opacity",.7),.7)*255)
-                draw.rounded_rectangle((x,y,x+bw,y+bh),radius=max(0,min(min(bw,bh)//2,int(float(item.get("corner_radius",5))))),fill=f"{bg}{alpha:02x}")
-            draw.text((x+px-bbox[0],y+py-bbox[1]),text,font=font,fill=_color(item.get("color"),"#FFD700"),stroke_width=stroke,stroke_fill=_color(item.get("outline_color"),"#000000"))
-            path=os.path.join(workdir,f"caption-{n}.png"); image.save(path,"PNG"); clips.append(ImageClip(path).set_start(start).set_duration(end-start))
+                bg=_color(item.get("bg_color"),"#000000")[:7]; alpha=round(_opacity(item.get("bg_opacity",.7),.7)*255); draw.rounded_rectangle((0,0,bw-1,bh-1),radius=max(0,min(min(bw,bh)//2,int(float(item.get("corner_radius",5))))),fill=f"{bg}{alpha:02x}")
+            draw.text((px-bbox[0],py-bbox[1]),text,font=font,fill=_color(item.get("color"),"#FFD700"),stroke_width=stroke,stroke_fill=_color(item.get("outline_color"),"#000000"))
+            path=os.path.join(workdir,f"caption-{n}.png"); image.save(path,"PNG"); del draw,image,font; gc.collect()
+            clips.append(ImageClip(path).set_position((x,y)).set_start(start).set_duration(end-start))
         except (TypeError,ValueError,OSError,OverflowError) as exc:
             print(f"Warning: skipping invalid caption {n} ({type(exc).__name__}).",flush=True)
     return clips
@@ -374,21 +390,20 @@ def _text_watermark_clip(text,position,width,height,duration,workdir,font_name="
     text=str(text or "").strip()
     if not text:return None
     size=max(1,min(1000,int(font_size))) if int(font_size or 0)>0 else max(14,int(min(width,height)*.035))
-    font=_font_for_size(size,font_name,text); probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=1)
+    font=_font_for_size(size,font_name,text); probe_image=PIL.Image.new("RGBA",(1,1)); bbox=PIL.ImageDraw.Draw(probe_image).textbbox((0,0),text,font=font,stroke_width=1); probe_image.close(); del probe_image; gc.collect()
     temp=PIL.Image.new("RGBA",(bbox[2]-bbox[0]+8,bbox[3]-bbox[1]+8),(0,0,0,0)); alpha=round(_opacity(opacity,.5)*255); c=_color(color,"#ffffff")[:7]
     PIL.ImageDraw.Draw(temp).text((4-bbox[0],4-bbox[1]),text,font=font,fill=f"{c}{alpha:02x}",stroke_width=1,stroke_fill=f"#000000{alpha:02x}")
     max_w,max_h=max(1,width-24),max(1,height-24)
     if temp.width>max_w or temp.height>max_h:
-        scale=min(max_w/temp.width,max_h/temp.height)
-        resampling=PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image,"Resampling") else PIL.Image.LANCZOS
-        temp=temp.resize((max(1,int(temp.width*scale)),max(1,int(temp.height*scale))),resampling)
-    x,y=_position_for(position,width,height,temp); overlay=PIL.Image.new("RGBA",(width,height),(0,0,0,0)); overlay.alpha_composite(temp,(int(max(0,min(width-temp.width,x))),int(max(0,min(height-temp.height,y)))))
-    path=os.path.join(workdir,"watermark-text.png"); overlay.save(path,"PNG"); return ImageClip(path).set_duration(duration)
+        scale=min(max_w/temp.width,max_h/temp.height); resampling=PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image,"Resampling") else PIL.Image.LANCZOS; resized=temp.resize((max(1,int(temp.width*scale)),max(1,int(temp.height*scale))),resampling); temp.close(); del temp; temp=resized
+    x,y=_position_for(position,width,height,temp); path=os.path.join(workdir,"watermark-text.png"); temp.save(path,"PNG"); temp_size=temp.size; temp.close(); del temp,font; gc.collect()
+    clip=ImageClip(path).set_duration(duration); clip=clip.set_position((int(max(0,min(width-temp_size[0],x))),int(max(0,min(height-temp_size[1],y))))); return clip
 
 
 def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
     # Required z-order: base video < captions < logo < watermark.
-    layers=[base]; layers.extend(_caption_clips(captions_data,width,height,duration,workdir))
+    caption_started=time.monotonic(); layers=[base]; layers.extend(_caption_clips(captions_data,width,height,duration,workdir)); _log_step("render","captions",caption_started)
+    overlay_started=time.monotonic()
     if logo_path:
         clip=ImageClip(logo_path); desired=max(20,min(500,int(logo_width),width-24)); scale=min(desired/max(1,clip.w),(height-24)/max(1,clip.h))
         if int(logo_corner_radius or 0) > 0:
@@ -401,41 +416,71 @@ def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=N
         clip=clip.set_position(lambda t:_position_for(logo_position,width,height,clip)); layers.append(clip)
     watermark=_text_watermark_clip(watermark_text,watermark_position,width,height,duration,workdir,watermark_font,watermark_size,watermark_opacity,watermark_color)
     if watermark is not None:layers.append(watermark)
+    _log_step("render","logo/watermark",overlay_started)
     return CompositeVideoClip(layers,size=(width,height))
 
 
 def _verify_mp4(path,expected_duration):
-    if not os.path.isfile(path) or os.path.getsize(path)==0:raise RuntimeError("Encoder produced an empty MP4")
-    clip=VideoFileClip(path)
-    try:
-        vd=float(clip.duration or 0); ad=float(clip.audio.duration or 0) if clip.audio is not None else 0
-        if not math.isfinite(vd) or vd<=0:raise RuntimeError("MP4 has no valid video duration")
-        if not math.isfinite(ad) or ad<=0:raise RuntimeError("MP4 has no valid audio duration")
-        tolerance=max(1.0,2/24)
-        if abs(vd-expected_duration)>tolerance or abs(ad-expected_duration)>tolerance:raise RuntimeError("MP4 duration does not match audio timeline")
-    finally:clip.close()
+    if not os.path.isfile(path) or os.path.getsize(path)==0: raise RuntimeError("Encoder produced an empty MP4")
+    ffprobe=shutil.which("ffprobe") or str(Path(imageio_ffmpeg.get_ffmpeg_exe()).with_name("ffprobe"))
+    if not os.path.isfile(ffprobe): raise RuntimeError("ffprobe is unavailable for MP4 verification")
+    result=subprocess.run([ffprobe,"-v","error","-threads","1","-show_entries","format=duration:stream=codec_type,duration","-of","json",path],check=True,capture_output=True,text=True)
+    data=json.loads(result.stdout or "{}"); streams=data.get("streams",[]); vd=ad=0.0
+    for stream in streams:
+        value=float(stream.get("duration") or 0)
+        if stream.get("codec_type")=="video": vd=max(vd,value)
+        elif stream.get("codec_type")=="audio": ad=max(ad,value)
+    if not math.isfinite(vd) or vd<=0: raise RuntimeError("MP4 has no valid video duration")
+    if not math.isfinite(ad) or ad<=0: raise RuntimeError("MP4 has no valid audio duration")
+    tolerance=max(1.0,2/24)
+    if abs(vd-expected_duration)>tolerance or abs(ad-expected_duration)>tolerance: raise RuntimeError("MP4 duration does not match audio timeline")
+
+
+def _render_visual_segments(paths,media_types,duration,width,height,workdir,prefix="visual"):
+    """Render one visual segment at a time, close it, then join disk-backed MP4s."""
+    ffmpeg=imageio_ffmpeg.get_ffmpeg_exe(); segment_paths=[]; each=duration/len(paths); elapsed=0.0
+    for i,path in enumerate(paths):
+        seg=duration-elapsed if i==len(paths)-1 else each; segment_path=os.path.join(workdir,f"{prefix}-segment-{i+1}.mp4"); src=fitted=None
+        try:
+            if media_types[i]:
+                src=VideoFileClip(path); sd=float(src.duration or 0)
+                if not math.isfinite(sd) or sd<=0: raise HTTPException(status_code=422,detail="A visual video has no valid duration.")
+                fitted=src.loop(duration=seg) if sd<seg else src.subclip(0,seg); fitted=fitted.set_duration(seg).without_audio()
+            else:
+                src=ImageClip(path).set_duration(seg); fitted=_fit_to_canvas(src,width,height).set_duration(seg)
+            fitted.write_videofile(segment_path,fps=24,codec="libx264",audio=False,preset="ultrafast",threads=1,logger=None)
+            segment_paths.append(segment_path); elapsed+=seg
+        finally:
+            for clip in (fitted,src):
+                if clip is not None:
+                    try: clip.close()
+                    except Exception: pass
+            del fitted,src; gc.collect()
+    concat_list=os.path.join(workdir,f"{prefix}-concat.txt")
+    with open(concat_list,"w",encoding="utf-8") as handle:
+        for item in segment_paths: handle.write("file '"+item.replace("'","'\\''")+"'\n")
+    joined=os.path.join(workdir,f"{prefix}-joined.mp4")
+    subprocess.run([ffmpeg,"-y","-threads","1","-f","concat","-safe","0","-i",concat_list,"-c","copy","-an",joined],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    return joined
 
 
 def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
-    """Render stills and overlays; Idea titles are UI-only and never rendered in the export."""
-    if not image_paths:raise ValueError("At least one visual is required")
-    width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720)); opened=[]
+    if not image_paths: raise ValueError("At least one visual is required")
+    width,height=_render_dimensions(ratio); opened=[]; started=time.monotonic()
     try:
-        sped=os.path.join(workdir,"auto-sped-audio.wav"); _atempo_audio(audio_path,sped,speed); audio=AudioFileClip(sped); opened.append(audio)
-        duration=float(audio.duration or 0)
-        if not math.isfinite(duration) or duration<=0:raise RuntimeError("Audio has no valid duration")
-        each=duration/len(image_paths); elapsed=0; segments=[]
-        for i,path in enumerate(image_paths):
-            segment=duration-elapsed if i==len(image_paths)-1 else each
-            src=ImageClip(path).set_duration(segment); fitted=_fit_to_canvas(src,width,height).set_duration(segment); opened.extend([src,fitted]); segments.append(fitted); elapsed+=segment
-        track=concatenate_videoclips(segments,method="chain").set_duration(duration)
-        final=_compose_layers(track,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_audio(audio)
-        opened.extend([track,final]); final.write_videofile(output_path,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"auto-temp.m4a"),remove_temp=True,logger=None)
-        _verify_mp4(output_path,duration); return duration
+        sped=os.path.join(workdir,"auto-sped-audio.wav"); atempo_started=time.monotonic(); _atempo_audio(audio_path,sped,speed); _log_step("/generate-auto","speed atempo",atempo_started); audio_started=time.monotonic(); audio=AudioFileClip(sped); opened.append(audio); duration=float(audio.duration or 0); _log_step("/generate-auto","audio load",audio_started)
+        if not math.isfinite(duration) or duration<=0: raise RuntimeError("Audio has no valid duration")
+        _duration_guard(duration,"/generate-auto")
+        media_types=[False]*len(image_paths); joined=_render_visual_segments(image_paths,media_types,duration,width,height,workdir,"auto")
+        base=VideoFileClip(joined).without_audio(); opened.append(base)
+        t=time.monotonic(); final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_audio(audio); _log_step("/generate-auto","captions/logo/watermark",t); opened.append(final)
+        t=time.monotonic(); final.write_videofile(output_path,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",threads=1,temp_audiofile=os.path.join(workdir,"auto-temp.m4a"),remove_temp=True,logger=None); _log_step("/generate-auto","write_videofile",t)
+        t=time.monotonic(); _verify_mp4(output_path,duration); _log_step("/generate-auto","verify",t); return duration
     finally:
         for clip in reversed(opened):
-            try:clip.close()
-            except Exception:pass
+            try: clip.close()
+            except Exception: pass
+        gc.collect()
 
 
 def _duration_seconds(value):
@@ -655,7 +700,7 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
 
 @api.post("/generate-auto")
 async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
-    selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
+    request_started=time.monotonic(); print("[/generate-auto] start", flush=True); selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
     if ratio not in {"16-9","9-16","1-1"}:raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
@@ -686,6 +731,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         try:actual_duration=float(probe.duration or 0)
         finally:probe.close()
         if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
+        _duration_guard(actual_duration,"/generate-auto")
         width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}[ratio]
         images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height,gemini_api_key)
         if not images:images=_create_auto_placeholder_images(workdir,width,height)
@@ -696,7 +742,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         response_headers={}
         if selected_mode=="category":
             response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
-        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",headers=response_headers,background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
+        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",headers=response_headers,background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate-auto] end: {time.monotonic()-request_started:.2f}s",flush=True); return response
     except HTTPException:raise
     except Exception as exc:
         print(f"Auto-Studio generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Auto-Studio could not create the video. Please try again.") from exc
@@ -721,19 +767,14 @@ def _verify_image(path):
 
 @api.post("/generate")
 def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),commentary_mode:str=Form("auto"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),speed:float=Form(1.0)):
-    commentary_mode = str(commentary_mode or "auto").strip().lower()
-    if commentary_mode not in {"auto", "original"}:
-        raise HTTPException(status_code=422, detail="commentary_mode must be auto or original.")
-    if ratio not in {"16-9", "9-16", "1-1"}:
-        raise HTTPException(status_code=422, detail="Ratio must be 16-9, 9-16, or 1-1.")
-    if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
-    if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
-    audio_segments=[item for item in (audios or []) if item is not None and item.filename]
-    if not audio_segments and audio is not None and audio.filename: audio_segments=[audio]
+    request_started=time.monotonic(); print("[/generate] start",flush=True); commentary_mode=str(commentary_mode or "auto").strip().lower()
+    if commentary_mode not in {"auto","original"}: raise HTTPException(status_code=422,detail="commentary_mode must be auto or original.")
+    if ratio not in {"16-9","9-16","1-1"}: raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
+    if not math.isfinite(speed) or not .5<=speed<=2: raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
+    if not math.isfinite(volume) or not 0<=volume<=2: raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
+    audio_segments=[item for item in (audios or []) if item is not None and item.filename] or ([audio] if audio is not None and audio.filename else [])
     if not audio_segments: raise HTTPException(status_code=422,detail="Upload at least one audio segment.")
-    try:
-        parsed_overrides=json.loads(audio_overrides or "[]")
-        if not isinstance(parsed_overrides,list): raise ValueError
+    try: parsed_overrides=json.loads(audio_overrides or "[]"); parsed_overrides=parsed_overrides if isinstance(parsed_overrides,list) else (_ for _ in ()).throw(ValueError())
     except (TypeError,ValueError): raise HTTPException(status_code=422,detail="audio_overrides must be a JSON array.")
     override_map={}
     for item in parsed_overrides:
@@ -742,90 +783,50 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         except (TypeError,ValueError): raise HTTPException(status_code=422,detail="Invalid audio override.")
         if not 0<=index<len(audio_segments) or not 0<=item_volume<=2 or not .5<=item_speed<=2 or not math.isfinite(item_volume) or not math.isfinite(item_speed): raise HTTPException(status_code=422,detail="Invalid audio override range.")
         override_map[index]=(item_volume,item_speed)
-    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or (logo_radius is not None and not 0<=logo_radius<=200) or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
-    # visuals is the opt-in multi-image field and wins whenever supplied.
-    selected=[v for v in (visuals or []) if v is not None and v.filename]
-    if selected:
-        if len(selected)>10:raise HTTPException(status_code=422,detail="At most 10 visuals are supported.")
-    elif visual is not None and visual.filename:selected=[visual]
-    else:raise HTTPException(status_code=422,detail="Upload a visual or one to ten visuals.")
-    workdir=tempfile.mkdtemp(prefix="redcat-studio-"); clips=[]; ready=False
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or (logo_radius is not None and not 0<=logo_radius<=200) or watermark_size<0: raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    selected=[v for v in (visuals or []) if v is not None and v.filename] or ([visual] if visual is not None and visual.filename else [])
+    if not selected: raise HTTPException(status_code=422,detail="Upload a visual or one to ten visuals.")
+    if len(selected)>10: raise HTTPException(status_code=422,detail="At most 10 visuals are supported.")
+    workdir=tempfile.mkdtemp(prefix="redcat-studio-"); opened=[]; ready=False
     try:
-        processed=[]
-        ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+        processed=[]; ffmpeg=imageio_ffmpeg.get_ffmpeg_exe(); phase=time.monotonic()
         for index,segment in enumerate(audio_segments):
-            raw_path=os.path.join(workdir,f"audio-segment-{index}"+_suffix(segment,".bin")); open(raw_path,"wb").write(segment.file.read())
-            try:
-                probe=AudioFileClip(raw_path); raw_duration=float(probe.duration or 0); probe.close()
-                if not math.isfinite(raw_duration) or raw_duration<=0: raise ValueError("invalid duration")
-            except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} is not readable.") from exc
-            item_volume,item_speed=override_map.get(index,(1.0,1.0)); output_path=os.path.join(workdir,f"audio-processed-{index}.wav")
-            try: _atempo_audio(raw_path,output_path,item_speed,item_volume)
-            except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} could not be processed.") from exc
-            processed.append(output_path)
+            raw_path=os.path.join(workdir,f"audio-segment-{index}"+_suffix(segment,".bin")); open(raw_path,"wb").write(segment.file.read()); probe=AudioFileClip(raw_path)
+            try: raw_duration=float(probe.duration or 0)
+            finally: probe.close()
+            if not math.isfinite(raw_duration) or raw_duration<=0: raise HTTPException(status_code=422,detail=f"Audio segment {index+1} is not readable.")
+            item_volume,item_speed=override_map.get(index,(1.0,1.0)); output_path=os.path.join(workdir,f"audio-processed-{index}.wav"); _atempo_audio(raw_path,output_path,item_speed,item_volume); processed.append(output_path)
         if len(processed)==1: concatenated=processed[0]
         else:
             concat_list=os.path.join(workdir,"audio-concat.txt")
             with open(concat_list,"w",encoding="utf-8") as handle:
                 for item in processed: handle.write("file '"+item.replace("'","'\\''")+"'\n")
-            concatenated=os.path.join(workdir,"concatenated-audio.wav")
-            try: subprocess.run([ffmpeg,"-y","-f","concat","-safe","0","-i",concat_list,"-map","0:a:0","-c:a","pcm_s16le","-ar","44100","-ac","2",concatenated],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-            except Exception as exc: raise HTTPException(status_code=422,detail="Audio segments could not be concatenated.") from exc
-        sped=os.path.join(workdir,"audio-bulk-processed.wav")
-        try: _atempo_audio(concatenated,sped,speed,volume)
-        except Exception as exc: raise HTTPException(status_code=422,detail="Combined audio could not be processed.") from exc
-        audio_clip=AudioFileClip(sped); clips.append(audio_clip)
-        duration=float(audio_clip.duration or 0)
-        if not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="The uploaded audio has no valid duration.")
-        paths=[]
-        media_types=[]
-        video_suffixes={".mp4",".mov",".m4v",".webm",".avi",".gif"}
+            concatenated=os.path.join(workdir,"concatenated-audio.wav"); subprocess.run([ffmpeg,"-y","-threads","1","-f","concat","-safe","0","-i",concat_list,"-map","0:a:0","-c:a","pcm_s16le","-ar","44100","-ac","2",concatenated],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        sped=os.path.join(workdir,"audio-bulk-processed.wav"); atempo_started=time.monotonic(); _atempo_audio(concatenated,sped,speed,volume); _log_step("/generate","speed atempo",atempo_started); audio_started=time.monotonic(); audio_clip=AudioFileClip(sped); opened.append(audio_clip); duration=float(audio_clip.duration or 0); _log_step("/generate","audio load",audio_started); _duration_guard(duration,"/generate")
+        paths=[]; media_types=[]; video_suffixes={".mp4",".mov",".m4v",".webm",".avi",".gif"}
         for i,upload in enumerate(selected):
-            path=os.path.join(workdir,f"visual-{i+1}"+_suffix(upload,".img")); open(path,"wb").write(upload.file.read())
-            suffix=Path(upload.filename or "").suffix.lower(); content_type=str(getattr(upload,"content_type","") or "").lower()
-            is_video=suffix in video_suffixes or content_type.startswith("video/") or content_type=="image/gif"
+            path=os.path.join(workdir,f"visual-{i+1}"+_suffix(upload,".img")); open(path,"wb").write(upload.file.read()); suffix=Path(upload.filename or "").suffix.lower(); content_type=str(getattr(upload,"content_type","") or "").lower(); is_video=suffix in video_suffixes or content_type.startswith("video/") or content_type=="image/gif"
             if not is_video: _verify_image(path)
             paths.append(path); media_types.append(is_video)
-        width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720))
-        if commentary_mode == "original":
-            if len(paths) != 1 or not media_types[0]:
-                raise HTTPException(status_code=422, detail="Original commentary mode requires one uploaded video.")
-        each=duration/len(paths); elapsed=0; segments=[]
-        for i,path in enumerate(paths):
-            seg=duration-elapsed if i==len(paths)-1 else each
-            if media_types[i]:
-                src=VideoFileClip(path); clips.append(src); sd=float(src.duration or 0)
-                if not math.isfinite(sd) or sd<=0: raise HTTPException(status_code=422,detail="A visual video has no valid duration.")
-                fitted=src.loop(duration=seg) if sd<seg else src.subclip(0,seg)
-                fitted=fitted.set_duration(seg).without_audio(); clips.append(fitted)
-                fit=_fit_to_canvas(fitted,width,height).set_duration(seg); clips.append(fit)
-            else:
-                src=ImageClip(path).set_duration(seg); fit=_fit_to_canvas(src,width,height).set_duration(seg); clips.extend([src,fit])
-            segments.append(fit); elapsed+=seg
-        base=concatenate_videoclips(segments,method="chain").set_duration(duration); clips.append(base)
-        bgm_clip=None
+        if commentary_mode=="original" and (len(paths)!=1 or not media_types[0]): raise HTTPException(status_code=422,detail="Original commentary mode requires one uploaded video.")
+        width,height=_render_dimensions(ratio); joined=_render_visual_segments(paths,media_types,duration,width,height,workdir,"main"); base=VideoFileClip(joined).without_audio(); opened.append(base)
+        bgm_clip=None; final_audio=audio_clip
         if bgm is not None and bgm.filename:
-            bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read())
-            sped_bgm=os.path.join(workdir,"sped-bgm.wav"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); clips.append(bgm_clip)
-            bgm_clip=bgm_clip.loop(duration=duration) if bgm_clip.duration<duration else bgm_clip.subclip(0,duration); clips.append(bgm_clip)
-            final_audio=CompositeAudioClip([audio_clip,bgm_clip]); clips.append(final_audio)
-        else:final_audio=audio_clip
+            bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read()); sped_bgm=os.path.join(workdir,"sped-bgm.wav"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); opened.append(bgm_clip); bgm_clip=bgm_clip.loop(duration=duration) if bgm_clip.duration<duration else bgm_clip.subclip(0,duration); final_audio=CompositeAudioClip([audio_clip,bgm_clip]); opened.append(final_audio)
         logo_path=None
-        if logo is not None and logo.filename:
-            logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
-        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius).set_duration(duration).set_audio(final_audio)
-        clips.append(final); output=os.path.join(workdir,"output.mp4")
-        final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None)
-        _verify_mp4(output,duration)
-        response=FileResponse(output,media_type="video/mp4",filename="motivation_video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; return response
-    except HTTPException:raise
+        if logo is not None and logo.filename: logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
+        t=time.monotonic(); final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius).set_duration(duration).set_audio(final_audio); opened.append(final); _log_step("/generate","captions/logo/watermark",t)
+        output=os.path.join(workdir,"output.mp4"); t=time.monotonic(); final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",threads=1,temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None); _log_step("/generate","write_videofile",t)
+        t=time.monotonic(); _verify_mp4(output,duration); _log_step("/generate","verify",t); response=FileResponse(output,media_type="video/mp4",filename="motivation_video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate] end: {time.monotonic()-request_started:.2f}s",flush=True); return response
+    except HTTPException: raise
     except Exception as exc:
-        print(f"Video generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Video generation failed. Please check the uploaded media and try again.") from exc
+        print(f"[/generate] failed after {time.monotonic()-request_started:.2f}s at render/encode ({type(exc).__name__})",flush=True); return JSONResponse(status_code=500,content={"error":"Video generation failed. Please try again."})
     finally:
-        for clip in reversed(clips):
-            try:clip.close()
-            except Exception:pass
-        if not ready:shutil.rmtree(workdir,ignore_errors=True)
+        for clip in reversed(opened):
+            try: clip.close()
+            except Exception: pass
+        gc.collect()
+        if not ready: shutil.rmtree(workdir,ignore_errors=True)
 
 
 @api.post("/visual-to-gif")
