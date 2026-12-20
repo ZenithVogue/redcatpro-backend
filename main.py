@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 import PIL.Image
+import PIL.ImageChops
 import PIL.ImageDraw
 import PIL.ImageFont
 import imageio_ffmpeg
@@ -297,7 +298,7 @@ def _parse_captions(raw):
 def _font_for_size(size, font_name="NotoSansMyanmar-Bold", text=""):
     assets=Path(__file__).parent/"assets"
     myanmar=any("\u1000"<=c<="\u109f" for c in text)
-    font_map={"notosansmyanmar-bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar":"NotoSansMyanmar-Bold.ttf","inter":"Inter-Regular.ttf","inter-regular":"Inter-Regular.ttf","inter-regular.ttf":"Inter-Regular.ttf","serif":"DejaVuSerif.ttf","monospace":"DejaVuSansMono.ttf"}
+    font_map={"notosansmyanmar-bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar bold":"NotoSansMyanmar-Bold.ttf","noto sans myanmar":"NotoSansMyanmar-Bold.ttf","noto sans myanmar, sans-serif":"NotoSansMyanmar-Bold.ttf","pyidaungsu, sans-serif":"NotoSansMyanmar-Bold.ttf","inter":"Inter-Regular.ttf","inter-regular":"Inter-Regular.ttf","inter-regular.ttf":"Inter-Regular.ttf","arial, sans-serif":"Inter-Regular.ttf","roboto, sans-serif":"Inter-Regular.ttf","impact, sans-serif":"Inter-Regular.ttf","serif":"DejaVuSerif.ttf","monospace":"DejaVuSansMono.ttf"}
     requested=str(font_name or "NotoSansMyanmar-Bold")
     candidates=["NotoSansMyanmar-Bold.ttf"] if myanmar else [font_map.get(requested.lower(),requested)]
     for name in candidates:
@@ -330,21 +331,31 @@ def _caption_clips(raw,width,height,duration,workdir):
         try:
             start=max(0,float(item.get("start",0))); end=min(duration,float(item.get("end",duration)))
             if not math.isfinite(start) or not math.isfinite(end) or end<=start: continue
-            text=str(item["text"]).strip(); size=max(1,min(300,int(float(item.get("font_size",item.get("size",18))))))
-            font=_font_for_size(size,text=text); stroke=max(0,min(30,int(float(item.get("outline_width",item.get("outlineWidth",2))))))
+            text=str(item["text"]).strip(); size=max(1,min(1000,int(float(item.get("font_size",item.get("size",18))))))
+            font=_font_for_size(size,item.get("font_family",item.get("font","NotoSansMyanmar-Bold")),text); stroke=max(0,min(100,int(float(item.get("outline_width",item.get("outlineWidth",2))))))
             probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=stroke)
-            tw,th=max(1,bbox[2]-bbox[0]),max(1,bbox[3]-bbox[1]); px=max(0,min(60,int(float(item.get("box_pad_x",12))))); py=max(0,min(60,int(float(item.get("box_pad_y",6)))))
+            tw,th=max(1,bbox[2]-bbox[0]),max(1,bbox[3]-bbox[1]); px=max(0,min(width//2,int(float(item.get("box_pad_x",12))))); py=max(0,min(height//2,int(float(item.get("box_pad_y",6)))))
             bw,bh=min(width,tw+2*px),min(height,th+2*py); pos=item.get("position") if isinstance(item.get("position"),dict) else {}
-            x,y=item.get("x",pos.get("x")),item.get("y",pos.get("y"))
-            if x is None:x=(width-bw)/2
-            elif 0<=float(x)<=1:x=float(x)*width
-            if y is None:y=height-bh-max(12,int(height*.08))
-            elif 0<=float(y)<=1:y=float(y)*height
+            x_pct=item.get("xPct",pos.get("xPct")); y_pct=item.get("yPct",pos.get("yPct"))
+            preset_points={"top-left":(.05,.10),"top-center":(.50,.10),"top-right":(.95,.10),"middle-left":(.05,.50),"center":(.50,.50),"middle-right":(.95,.50),"bottom-left":(.05,.90),"bottom-center":(.50,.90),"bottom-right":(.95,.90)}
+            preset_point=preset_points.get(str(item.get("preset",pos.get("preset",""))))
+            if x_pct is None and y_pct is None and preset_point: x_pct,y_pct=preset_point
+            if x_pct is not None or y_pct is not None:
+                center_x=width*max(0.0,min(1.0,float(.5 if x_pct is None else x_pct)))
+                center_y=height*max(0.0,min(1.0,float(.9 if y_pct is None else y_pct)))
+                x=center_x-bw/2; y=center_y-bh/2
+            else:
+                # Legacy x/y are top-left coordinates; new xPct/yPct are centered anchors.
+                x,y=item.get("x",pos.get("x")),item.get("y",pos.get("y"))
+                if x is None:x=(width-bw)/2
+                elif 0<=float(x)<=1:x=float(x)*width
+                if y is None:y=height-bh-max(12,int(height*.08))
+                elif 0<=float(y)<=1:y=float(y)*height
             x=int(max(0,min(width-bw,float(x)))); y=int(max(0,min(height-bh,float(y))))
             image=PIL.Image.new("RGBA",(width,height),(0,0,0,0)); draw=PIL.ImageDraw.Draw(image)
             if bool(item.get("bg_enabled",item.get("enabled",False))):
                 bg=_color(item.get("bg_color"),"#000000")[:7]; alpha=round(_opacity(item.get("bg_opacity",.7),.7)*255)
-                draw.rounded_rectangle((x,y,x+bw,y+bh),radius=max(0,min(200,int(float(item.get("corner_radius",5))))),fill=f"{bg}{alpha:02x}")
+                draw.rounded_rectangle((x,y,x+bw,y+bh),radius=max(0,min(min(bw,bh)//2,int(float(item.get("corner_radius",5))))),fill=f"{bg}{alpha:02x}")
             draw.text((x+px-bbox[0],y+py-bbox[1]),text,font=font,fill=_color(item.get("color"),"#FFD700"),stroke_width=stroke,stroke_fill=_color(item.get("outline_color"),"#000000"))
             path=os.path.join(workdir,f"caption-{n}.png"); image.save(path,"PNG"); clips.append(ImageClip(path).set_start(start).set_duration(end-start))
         except (TypeError,ValueError,OSError,OverflowError) as exc:
@@ -362,7 +373,7 @@ def _position_for(position,width,height,clip):
 def _text_watermark_clip(text,position,width,height,duration,workdir,font_name="NotoSansMyanmar-Bold",font_size=0,opacity=.5,color="#ffffff"):
     text=str(text or "").strip()
     if not text:return None
-    size=max(14,min(500,int(font_size))) if int(font_size or 0)>0 else max(14,int(min(width,height)*.035))
+    size=max(1,min(1000,int(font_size))) if int(font_size or 0)>0 else max(14,int(min(width,height)*.035))
     font=_font_for_size(size,font_name,text); probe=PIL.ImageDraw.Draw(PIL.Image.new("RGBA",(1,1))); bbox=probe.textbbox((0,0),text,font=font,stroke_width=1)
     temp=PIL.Image.new("RGBA",(bbox[2]-bbox[0]+8,bbox[3]-bbox[1]+8),(0,0,0,0)); alpha=round(_opacity(opacity,.5)*255); c=_color(color,"#ffffff")[:7]
     PIL.ImageDraw.Draw(temp).text((4-bbox[0],4-bbox[1]),text,font=font,fill=f"{c}{alpha:02x}",stroke_width=1,stroke_fill=f"#000000{alpha:02x}")
@@ -379,10 +390,14 @@ def _compose_layers(base,width,height,duration,workdir,captions_data,logo_path=N
     # Required z-order: base video < captions < logo < watermark.
     layers=[base]; layers.extend(_caption_clips(captions_data,width,height,duration,workdir))
     if logo_path:
-        if int(logo_corner_radius or 0) > 0:
-            src=PIL.Image.open(logo_path).convert("RGBA"); radius=max(0,min(500,int(logo_corner_radius))); mask=PIL.Image.new("L",src.size,0); PIL.ImageDraw.Draw(mask).rounded_rectangle((0,0,src.width,src.height),radius=radius,fill=255); src.putalpha(mask); rounded_path=os.path.join(workdir,"logo-rounded.png"); src.save(rounded_path,"PNG"); logo_path=rounded_path
         clip=ImageClip(logo_path); desired=max(20,min(500,int(logo_width),width-24)); scale=min(desired/max(1,clip.w),(height-24)/max(1,clip.h))
-        clip=clip.resize(max(.01,scale)).set_duration(duration).set_opacity(_opacity(logo_opacity,1))
+        if int(logo_corner_radius or 0) > 0:
+            # Apply radius after resizing so the requested radius is measured in exported pixels.
+            out_w=max(1,int(round(clip.w*scale))); out_h=max(1,int(round(clip.h*scale)))
+            with PIL.Image.open(logo_path) as source: src=source.convert("RGBA").resize((out_w,out_h),PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image,"Resampling") else PIL.Image.LANCZOS)
+            radius=max(0,min(min(out_w,out_h)//2,int(logo_corner_radius))); mask=PIL.Image.new("L",src.size,0); PIL.ImageDraw.Draw(mask).rounded_rectangle((0,0,out_w-1,out_h-1),radius=radius,fill=255); src.putalpha(PIL.ImageChops.multiply(src.getchannel("A"),mask)); rounded_path=os.path.join(workdir,"logo-rounded.png"); src.save(rounded_path,"PNG"); clip=ImageClip(rounded_path)
+        else: clip=clip.resize(max(.01,scale))
+        clip=clip.set_duration(duration).set_opacity(_opacity(logo_opacity,1))
         clip=clip.set_position(lambda t:_position_for(logo_position,width,height,clip)); layers.append(clip)
     watermark=_text_watermark_clip(watermark_text,watermark_position,width,height,duration,workdir,watermark_font,watermark_size,watermark_opacity,watermark_color)
     if watermark is not None:layers.append(watermark)
@@ -637,14 +652,14 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
 
 
 @api.post("/generate-auto")
-async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
+async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=Form(...),content:str=Form(...),voice:str=Form("my-MM-ThihaNeural"),ratio:str=Form("16-9"),speed:float=Form(1.0),volume:float=Form(1.0),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),duration:str=Form("60s"),script:str=Form(""),style:str=Form("auto"),script_style:Optional[str]=Form(None)):
     selected_mode=mode.strip().lower(); text=content.strip(); voice=voice.strip() or "my-MM-ThihaNeural"
     if selected_mode not in {"script","category"}:raise HTTPException(status_code=422,detail="Mode must be 'script' or 'category'.")
     if voice not in AUTO_ALLOWED_VOICES:raise HTTPException(status_code=422,detail="The selected voice is not supported.")
     if ratio not in {"16-9","9-16","1-1"}:raise HTTPException(status_code=422,detail="Ratio must be 16-9, 9-16, or 1-1.")
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
-    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or (logo_radius is not None and not 0<=logo_radius<=200) or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     if not text:raise HTTPException(status_code=400,detail="Script or category must not be empty.")
     if selected_mode=="script":
         if len(text)>5000:raise HTTPException(status_code=413,detail="Script must be 5,000 characters or fewer.")
@@ -675,7 +690,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         logo_path=None
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+Path(logo.filename).suffix); open(logo_path,"wb").write(await logo.read())
-        await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius)
+        await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius)
         response_headers={}
         if selected_mode=="category":
             response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
@@ -703,7 +718,7 @@ def _verify_image(path):
 
 
 @api.post("/generate")
-def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),speed:float=Form(1.0)):
+def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[UploadFile]]=File(None),gemini_api_key:Optional[str]=Form(None),audio_overrides:str=Form("[]"),volume:float=Form(1.0),bgm:Optional[UploadFile]=File(None),visual:Optional[UploadFile]=File(None),visuals:Optional[list[UploadFile]]=File(None),ratio:str=Form("16-9"),captions_data:str=Form("{}"),watermark_text:str=Form(""),watermark_font:str=Form("NotoSansMyanmar-Bold"),watermark_size:int=Form(0),watermark_position:str=Form("bottom-right"),watermark_opacity:float=Form(.5),watermark_color:str=Form("#ffffff"),logo:Optional[UploadFile]=File(None),logo_position:str=Form("top-right"),logo_width:int=Form(100),logo_opacity:float=Form(1.0),logo_corner_radius:int=Form(0),logo_radius:Optional[int]=Form(None),speed:float=Form(1.0)):
     if not math.isfinite(speed) or not .5<=speed<=2:raise HTTPException(status_code=422,detail="Speed must be between 0.5 and 2.0.")
     if not math.isfinite(volume) or not 0<=volume<=2:raise HTTPException(status_code=422,detail="Volume must be between 0 and 2.")
     audio_segments=[item for item in (audios or []) if item is not None and item.filename]
@@ -720,7 +735,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         except (TypeError,ValueError): raise HTTPException(status_code=422,detail="Invalid audio override.")
         if not 0<=index<len(audio_segments) or not 0<=item_volume<=2 or not .5<=item_speed<=2 or not math.isfinite(item_volume) or not math.isfinite(item_speed): raise HTTPException(status_code=422,detail="Invalid audio override range.")
         override_map[index]=(item_volume,item_speed)
-    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
+    if not 20<=logo_width<=500 or not 0<=logo_opacity<=1 or not 0<=watermark_opacity<=1 or not 0<=logo_corner_radius<=500 or (logo_radius is not None and not 0<=logo_radius<=200) or watermark_size<0:raise HTTPException(status_code=422,detail="Invalid logo or watermark settings.")
     # visuals is the opt-in multi-image field and wins whenever supplied.
     selected=[v for v in (visuals or []) if v is not None and v.filename]
     if selected:
@@ -788,7 +803,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         logo_path=None
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
-        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_duration(duration).set_audio(final_audio)
+        final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius).set_duration(duration).set_audio(final_audio)
         clips.append(final); output=os.path.join(workdir,"output.mp4")
         final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None)
         _verify_mp4(output,duration)
