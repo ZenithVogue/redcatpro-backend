@@ -274,7 +274,9 @@ def _atempo_audio(input_path, output_path, speed, volume=1.0):
     """Pitch-preserving audio speed using ffmpeg atempo; visuals are never sped up."""
     speed=float(speed)
     if not math.isfinite(speed) or not .5<=speed<=2: raise ValueError("Speed must be between 0.5 and 2.0.")
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-filter:a",f"atempo={speed:.8g},volume={volume:.8g}","-vn","-c:a","libmp3lame",output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    suffix=Path(output_path).suffix.lower()
+    codec=["-c:a","pcm_s16le"] if suffix==".wav" else ["-c:a","libmp3lame"]
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),"-y","-i",input_path,"-map","0:a:0","-af",f"atempo={speed:.8g},volume={float(volume):.8g}","-vn","-ar","44100","-ac","2",*codec,output_path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     return output_path
 
 
@@ -404,7 +406,7 @@ def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.
     if not image_paths:raise ValueError("At least one visual is required")
     width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.get(ratio,(1280,720)); opened=[]
     try:
-        sped=os.path.join(workdir,"auto-sped-audio.mp3"); _atempo_audio(audio_path,sped,speed); audio=AudioFileClip(sped); opened.append(audio)
+        sped=os.path.join(workdir,"auto-sped-audio.wav"); _atempo_audio(audio_path,sped,speed); audio=AudioFileClip(sped); opened.append(audio)
         duration=float(audio.duration or 0)
         if not math.isfinite(duration) or duration<=0:raise RuntimeError("Audio has no valid duration")
         each=duration/len(image_paths); elapsed=0; segments=[]
@@ -663,7 +665,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
     try:
         original=os.path.join(workdir,"voice.mp3"); await edge_tts.Communicate(script,voice).save(original)
         if not os.path.isfile(original) or not os.path.getsize(original):raise RuntimeError("TTS returned an empty file")
-        sped=os.path.join(workdir,"voice-sped.mp3"); _atempo_audio(original,sped,speed,volume); probe=AudioFileClip(sped)
+        sped=os.path.join(workdir,"voice-sped.wav"); _atempo_audio(original,sped,speed,volume); probe=AudioFileClip(sped)
         try:actual_duration=float(probe.duration or 0)
         finally:probe.close()
         if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
@@ -714,7 +716,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
     override_map={}
     for item in parsed_overrides:
         if not isinstance(item,dict): continue
-        try: index=int(item.get("index")); item_volume=float(item.get("volume",volume)); item_speed=float(item.get("speed",speed))
+        try: index=int(item.get("index")); item_volume=float(item.get("volume",1.0)); item_speed=float(item.get("speed",1.0))
         except (TypeError,ValueError): raise HTTPException(status_code=422,detail="Invalid audio override.")
         if not 0<=index<len(audio_segments) or not 0<=item_volume<=2 or not .5<=item_speed<=2 or not math.isfinite(item_volume) or not math.isfinite(item_speed): raise HTTPException(status_code=422,detail="Invalid audio override range.")
         override_map[index]=(item_volume,item_speed)
@@ -735,18 +737,21 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
                 probe=AudioFileClip(raw_path); raw_duration=float(probe.duration or 0); probe.close()
                 if not math.isfinite(raw_duration) or raw_duration<=0: raise ValueError("invalid duration")
             except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} is not readable.") from exc
-            item_volume,item_speed=override_map.get(index,(volume,speed)); output_path=os.path.join(workdir,f"audio-processed-{index}.mp3")
+            item_volume,item_speed=override_map.get(index,(1.0,1.0)); output_path=os.path.join(workdir,f"audio-processed-{index}.wav")
             try: _atempo_audio(raw_path,output_path,item_speed,item_volume)
             except Exception as exc: raise HTTPException(status_code=422,detail=f"Audio segment {index + 1} could not be processed.") from exc
             processed.append(output_path)
-        if len(processed)==1: sped=processed[0]
+        if len(processed)==1: concatenated=processed[0]
         else:
             concat_list=os.path.join(workdir,"audio-concat.txt")
             with open(concat_list,"w",encoding="utf-8") as handle:
                 for item in processed: handle.write("file '"+item.replace("'","'\\''")+"'\n")
-            sped=os.path.join(workdir,"concatenated-audio.mp3")
-            try: subprocess.run([ffmpeg,"-y","-f","concat","-safe","0","-i",concat_list,"-c:a","libmp3lame","-ar","44100","-ac","2",sped],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            concatenated=os.path.join(workdir,"concatenated-audio.wav")
+            try: subprocess.run([ffmpeg,"-y","-f","concat","-safe","0","-i",concat_list,"-map","0:a:0","-c:a","pcm_s16le","-ar","44100","-ac","2",concatenated],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             except Exception as exc: raise HTTPException(status_code=422,detail="Audio segments could not be concatenated.") from exc
+        sped=os.path.join(workdir,"audio-bulk-processed.wav")
+        try: _atempo_audio(concatenated,sped,speed,volume)
+        except Exception as exc: raise HTTPException(status_code=422,detail="Combined audio could not be processed.") from exc
         audio_clip=AudioFileClip(sped); clips.append(audio_clip)
         duration=float(audio_clip.duration or 0)
         if not math.isfinite(duration) or duration<=0:raise HTTPException(status_code=422,detail="The uploaded audio has no valid duration.")
@@ -776,7 +781,7 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
         bgm_clip=None
         if bgm is not None and bgm.filename:
             bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read())
-            sped_bgm=os.path.join(workdir,"sped-bgm.mp3"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); clips.append(bgm_clip)
+            sped_bgm=os.path.join(workdir,"sped-bgm.wav"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); clips.append(bgm_clip)
             bgm_clip=bgm_clip.loop(duration=duration) if bgm_clip.duration<duration else bgm_clip.subclip(0,duration); clips.append(bgm_clip)
             final_audio=CompositeAudioClip([audio_clip,bgm_clip]); clips.append(final_audio)
         else:final_audio=audio_clip
