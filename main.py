@@ -52,7 +52,7 @@ def _log_step(scope, step, started):
 
 
 def _render_dimensions(ratio):
-    return {"16-9": (1280, 720), "9-16": (720, 1280), "1-1": (720, 720)}.get(ratio, (1280, 720))
+    return {"16-9": (960, 540), "9-16": (540, 960), "1-1": (540, 540)}.get(ratio, (960, 540))
 
 
 def _duration_guard(duration, scope="/generate"):
@@ -382,7 +382,7 @@ def _caption_clips(raw,width,height,duration,workdir):
 def _position_for(position,width,height,clip):
     margin=12
     position=position if position in {"top-left","top-right","bottom-left","bottom-right","center"} else "top-right"
-    clip_width,clip_height=(clip.w,clip.h) if hasattr(clip,"w") else clip.size
+    clip_width,clip_height=(clip.w,clip.h) if hasattr(clip,"w") else (clip.size if hasattr(clip,"size") else clip)
     return {"top-left":(margin,margin),"top-right":(width-clip_width-margin,margin),"bottom-left":(margin,height-clip_height-margin),"bottom-right":(width-clip_width-margin,height-clip_height-margin),"center":((width-clip_width)/2,(height-clip_height)/2)}[position]
 
 
@@ -448,7 +448,7 @@ def _render_visual_segments(paths,media_types,duration,width,height,workdir,pref
                 fitted=src.loop(duration=seg) if sd<seg else src.subclip(0,seg); fitted=fitted.set_duration(seg).without_audio()
             else:
                 src=ImageClip(path).set_duration(seg); fitted=_fit_to_canvas(src,width,height).set_duration(seg)
-            fitted.write_videofile(segment_path,fps=24,codec="libx264",audio=False,preset="ultrafast",threads=1,logger=None)
+            fitted.write_videofile(segment_path,fps=20,codec="libx264",audio=False,preset="ultrafast",threads=1,logger=None)
             segment_paths.append(segment_path); elapsed+=seg
         finally:
             for clip in (fitted,src):
@@ -464,23 +464,59 @@ def _render_visual_segments(paths,media_types,duration,width,height,workdir,pref
     return joined
 
 
-def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
-    if not image_paths: raise ValueError("At least one visual is required")
-    width,height=_render_dimensions(ratio); opened=[]; started=time.monotonic()
+def _prepare_ffmpeg_overlays(captions_data,width,height,duration,workdir,logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
+    """Create small transparent overlay PNGs and return (path, x, y, start, end, opacity)."""
+    overlays=[]
+    caption_clips=_caption_clips(captions_data,width,height,duration,workdir)
     try:
-        sped=os.path.join(workdir,"auto-sped-audio.wav"); atempo_started=time.monotonic(); _atempo_audio(audio_path,sped,speed); _log_step("/generate-auto","speed atempo",atempo_started); audio_started=time.monotonic(); audio=AudioFileClip(sped); opened.append(audio); duration=float(audio.duration or 0); _log_step("/generate-auto","audio load",audio_started)
-        if not math.isfinite(duration) or duration<=0: raise RuntimeError("Audio has no valid duration")
-        _duration_guard(duration,"/generate-auto")
-        media_types=[False]*len(image_paths); joined=_render_visual_segments(image_paths,media_types,duration,width,height,workdir,"auto")
-        base=VideoFileClip(joined).without_audio(); opened.append(base)
-        t=time.monotonic(); final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius).set_audio(audio); _log_step("/generate-auto","captions/logo/watermark",t); opened.append(final)
-        t=time.monotonic(); final.write_videofile(output_path,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",threads=1,temp_audiofile=os.path.join(workdir,"auto-temp.m4a"),remove_temp=True,logger=None); _log_step("/generate-auto","write_videofile",t)
-        t=time.monotonic(); _verify_mp4(output_path,duration); _log_step("/generate-auto","verify",t); return duration
+        for n,clip in enumerate(caption_clips):
+            position=clip.pos(0) if callable(clip.pos) else clip.pos
+            if not isinstance(position,tuple): position=(0,0)
+            overlays.append((os.path.join(workdir,f"caption-{n}.png"),int(position[0]),int(position[1]),float(clip.start or 0),float((clip.start or 0)+(clip.duration or duration)),1.0))
     finally:
-        for clip in reversed(opened):
+        for clip in caption_clips:
             try: clip.close()
             except Exception: pass
-        gc.collect()
+    if logo_path:
+        with PIL.Image.open(logo_path) as source:
+            src=source.convert("RGBA")
+            desired=max(20,min(500,int(logo_width),width-24)); scale=min(desired/max(1,src.width),(height-24)/max(1,src.height)); out_w=max(1,int(round(src.width*scale))); out_h=max(1,int(round(src.height*scale)))
+            src=src.resize((out_w,out_h),PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image,"Resampling") else PIL.Image.LANCZOS)
+            if int(logo_corner_radius or 0)>0:
+                radius=max(0,min(min(out_w,out_h)//2,int(logo_corner_radius))); mask=PIL.Image.new("L",src.size,0); PIL.ImageDraw.Draw(mask).rounded_rectangle((0,0,out_w-1,out_h-1),radius=radius,fill=255); src.putalpha(PIL.ImageChops.multiply(src.getchannel("A"),mask))
+            logo_asset=os.path.join(workdir,"logo-overlay.png"); src.save(logo_asset,"PNG")
+        x,y=_position_for(logo_position,width,height,(out_w,out_h)); overlays.append((logo_asset,int(x),int(y),0.0,duration,_opacity(logo_opacity,1.0)))
+    watermark=_text_watermark_clip(watermark_text,watermark_position,width,height,duration,workdir,watermark_font,watermark_size,watermark_opacity,watermark_color)
+    if watermark is not None:
+        position=watermark.pos(0) if callable(watermark.pos) else watermark.pos; overlays.append((os.path.join(workdir,"watermark-text.png"),int(position[0]),int(position[1]),0.0,duration,1.0)); watermark.close()
+    return overlays
+
+
+def _mix_audio_for_ffmpeg(primary_path,bgm_path,duration,workdir):
+    if not bgm_path: return primary_path
+    mixed=os.path.join(workdir,"mixed-audio.wav"); ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([ffmpeg,"-y","-threads","1","-i",primary_path,"-stream_loop","-1","-i",bgm_path,"-filter_complex",f"[1:a]atrim=duration={duration:.3f},volume=0.3[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0[a]","-map","[a]","-ar","44100","-ac","2","-c:a","pcm_s16le",mixed],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    return mixed
+
+
+def _ffmpeg_encode(base_path,audio_path,output_path,duration,width,height,workdir,overlays=(),scope="/generate"):
+    ffmpeg=imageio_ffmpeg.get_ffmpeg_exe(); command=[ffmpeg,"-y","-threads","1","-i",base_path,"-i",audio_path]; filter_parts=[f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p[base]"]; last="base"
+    for index,(path,x,y,start,end,opacity) in enumerate(overlays,1):
+        command.extend(["-loop","1","-i",path]); label=f"ov{index}"; alpha=f",colorchannelmixer=aa={max(0.0,min(1.0,float(opacity))):.5g}" if opacity<.999 else ""; filter_parts.append(f"[{index+1}:v]format=rgba{alpha}[{label}]"); output_label=f"v{index}"; filter_parts.append(f"[{last}][{label}]overlay={x}:{y}:eof_action=pass:enable='between(t,{max(0,start):.3f},{min(duration,end):.3f})'[{output_label}]"); last=output_label
+    filter_parts[-1]=filter_parts[-1] if overlays else filter_parts[-1]
+    filter_complex=";".join(filter_parts); command.extend(["-filter_complex",filter_complex,"-map",f"[{last}]","-map","1:a:0","-t",f"{duration:.3f}","-r","20","-c:v","libx264","-preset","ultrafast","-crf","28","-pix_fmt","yuv420p","-c:a","aac","-b:a","96k","-movflags","+faststart","-shortest",output_path])
+    started=time.monotonic(); subprocess.run(command,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE); _log_step(scope,"ffmpeg encode",started)
+
+
+def _render_auto_video(audio_path,image_paths,output_path,ratio,workdir,speed=1.0,captions_data="{}",logo_path=None,logo_position="top-right",logo_width=100,logo_opacity=1.0,watermark_text="",watermark_font="NotoSansMyanmar-Bold",watermark_size=0,watermark_position="bottom-right",watermark_opacity=.5,watermark_color="#ffffff",logo_corner_radius=0):
+    if not image_paths: raise ValueError("At least one visual is required")
+    width,height=_render_dimensions(ratio); started=time.monotonic(); sped=os.path.join(workdir,"auto-sped-audio.wav"); _atempo_audio(audio_path,sped,speed); _log_step("/generate-auto","speed atempo",started); audio=AudioFileClip(sped)
+    try:
+        duration=float(audio.duration or 0); _log_step("/generate-auto","audio load",started)
+        if not math.isfinite(duration) or duration<=0: raise RuntimeError("Audio has no valid duration")
+        _duration_guard(duration,"/generate-auto"); joined=_render_visual_segments(image_paths,[False]*len(image_paths),duration,width,height,workdir,"auto"); overlays=_prepare_ffmpeg_overlays(captions_data,width,height,duration,workdir,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_corner_radius); _ffmpeg_encode(joined,sped,output_path,duration,width,height,workdir,overlays,"/generate-auto"); _verify_mp4(output_path,duration); return duration
+    finally:
+        audio.close(); gc.collect()
 
 
 def _duration_seconds(value):
@@ -732,7 +768,7 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         finally:probe.close()
         if not math.isfinite(actual_duration) or actual_duration<=0:raise RuntimeError("Invalid TTS duration")
         _duration_guard(actual_duration,"/generate-auto")
-        width,height={"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}[ratio]
+        width,height=_render_dimensions(ratio)
         images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height,gemini_api_key)
         if not images:images=_create_auto_placeholder_images(workdir,width,height)
         logo_path=None
@@ -742,7 +778,9 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         response_headers={}
         if selected_mode=="category":
             response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
-        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",headers=response_headers,background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate-auto] end: {time.monotonic()-request_started:.2f}s",flush=True); return response
+        total_elapsed=time.monotonic()-request_started
+        if total_elapsed>80: print("WARNING [/generate-auto]: approaching Render timeout",flush=True)
+        response=FileResponse(output,media_type="video/mp4",filename="redcat-auto-video.mp4",headers=response_headers,background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate-auto] end: {total_elapsed:.2f}s",flush=True); return response
     except HTTPException:raise
     except Exception as exc:
         print(f"Auto-Studio generation failed ({type(exc).__name__}).",flush=True); raise HTTPException(status_code=500,detail="Auto-Studio could not create the video. Please try again.") from exc
@@ -809,15 +847,17 @@ def generate_video(audio:Optional[UploadFile]=File(None),audios:Optional[list[Up
             if not is_video: _verify_image(path)
             paths.append(path); media_types.append(is_video)
         if commentary_mode=="original" and (len(paths)!=1 or not media_types[0]): raise HTTPException(status_code=422,detail="Original commentary mode requires one uploaded video.")
-        width,height=_render_dimensions(ratio); joined=_render_visual_segments(paths,media_types,duration,width,height,workdir,"main"); base=VideoFileClip(joined).without_audio(); opened.append(base)
-        bgm_clip=None; final_audio=audio_clip
+        width,height=_render_dimensions(ratio); joined=_render_visual_segments(paths,media_types,duration,width,height,workdir,"main")
+        bgm_path=None
         if bgm is not None and bgm.filename:
-            bgm_path=os.path.join(workdir,"bgm"+_suffix(bgm)); open(bgm_path,"wb").write(bgm.file.read()); sped_bgm=os.path.join(workdir,"sped-bgm.wav"); _atempo_audio(bgm_path,sped_bgm,speed); bgm_clip=AudioFileClip(sped_bgm).volumex(.3); opened.append(bgm_clip); bgm_clip=bgm_clip.loop(duration=duration) if bgm_clip.duration<duration else bgm_clip.subclip(0,duration); final_audio=CompositeAudioClip([audio_clip,bgm_clip]); opened.append(final_audio)
+            raw_bgm=os.path.join(workdir,"bgm"+_suffix(bgm)); open(raw_bgm,"wb").write(bgm.file.read()); bgm_path=os.path.join(workdir,"sped-bgm.wav"); _atempo_audio(raw_bgm,bgm_path,speed)
         logo_path=None
         if logo is not None and logo.filename: logo_path=os.path.join(workdir,"logo"+_suffix(logo,".png")); open(logo_path,"wb").write(logo.file.read())
-        t=time.monotonic(); final=_compose_layers(base,width,height,duration,workdir,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius).set_duration(duration).set_audio(final_audio); opened.append(final); _log_step("/generate","captions/logo/watermark",t)
-        output=os.path.join(workdir,"output.mp4"); t=time.monotonic(); final.write_videofile(output,fps=24,codec="libx264",audio_codec="aac",preset="ultrafast",threads=1,temp_audiofile=os.path.join(workdir,"temp-audio.m4a"),remove_temp=True,logger=None); _log_step("/generate","write_videofile",t)
-        t=time.monotonic(); _verify_mp4(output,duration); _log_step("/generate","verify",t); response=FileResponse(output,media_type="video/mp4",filename="motivation_video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate] end: {time.monotonic()-request_started:.2f}s",flush=True); return response
+        mixed_audio=_mix_audio_for_ffmpeg(sped,bgm_path,duration,workdir); overlays=_prepare_ffmpeg_overlays(captions_data,width,height,duration,workdir,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius)
+        output=os.path.join(workdir,"output.mp4"); _ffmpeg_encode(joined,mixed_audio,output,duration,width,height,workdir,overlays,"/generate")
+        t=time.monotonic(); _verify_mp4(output,duration); _log_step("/generate","verify",t); total_elapsed=time.monotonic()-request_started
+        if total_elapsed>80: print("WARNING [/generate]: approaching Render timeout",flush=True)
+        response=FileResponse(output,media_type="video/mp4",filename="motivation_video.mp4",background=BackgroundTask(shutil.rmtree,workdir,ignore_errors=True)); ready=True; print(f"[/generate] end: {total_elapsed:.2f}s",flush=True); return response
     except HTTPException: raise
     except Exception as exc:
         print(f"[/generate] failed after {time.monotonic()-request_started:.2f}s at render/encode ({type(exc).__name__})",flush=True); return JSONResponse(status_code=500,content={"error":"Video generation failed. Please try again."})
