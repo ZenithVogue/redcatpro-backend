@@ -13,3 +13,4 @@ redcat-*/
 *.mp3
 *.m4a
 receipts/
+.venv/
