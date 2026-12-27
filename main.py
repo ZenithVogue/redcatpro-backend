@@ -177,6 +177,10 @@ def _gemini_generate_content(prompt, request_key=None, config=None, scope="Gemin
                 return {"text": result_text, "model": model, "attempts": total_attempts}
             except Exception as exc:
                 last_error = exc
+                try:
+                    setattr(exc, "_redcat_attempts", total_attempts)
+                except Exception:
+                    pass
                 status = _gemini_status(exc)
                 print(f"[{scope}] model={model} attempt={attempt} status={status or 'error'} error={type(exc).__name__}", flush=True)
                 if not _gemini_retryable(exc):
@@ -1008,7 +1012,7 @@ async def generate_ideas(request:Request):
         ],
         "source": "fallback",
         "model": None,
-        "attempts": gemini_result["attempts"] if "gemini_result" in locals() else 0,
+        "attempts": gemini_result["attempts"] if "gemini_result" in locals() else getattr(exc, "_redcat_attempts", 0),
         "reason": fallback_reason,
         "style": style,
         "script_style": _style_metadata(style),
@@ -1139,21 +1143,33 @@ async def generate_script(request:Request):
         return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
 
 
-def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None):
-    # Auto Studio image generation is server-configured. Never accept or log a
-    # client-provided Gemini key for this workflow.
+def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None,metadata=None):
+    # Image prompt text uses the same retry/model-failover policy as other Gemini text calls.
     client=_gemini_client()
-    if client is None:return []
+    if client is None:
+        if metadata is not None: metadata.update({"source":"fallback","model":None,"attempts":0})
+        return []
     count=max(4,min(8,int(math.ceil(max(1,duration)/10))))
+    total_attempts=0
     try:
-        answer=client.models.generate_content(model="gemini-2.0-flash",contents=f"Split this narration into exactly {count} sequential scene beats. Return JSON only {{\"beats\":[\"...\"]}}.\n{script}")
-        parsed=_json_response(getattr(answer,"text","") or ""); beats=parsed.get("beats") if isinstance(parsed,dict) else None
+        answer=_gemini_generate_content(
+            f"Split this narration into exactly {count} sequential scene beats. Return JSON only {{\"beats\":[\"...\"]}}.\n{script}",
+            scope="/generate-auto image beats"
+        )
+        total_attempts += answer["attempts"]
+        parsed=_json_response(answer["text"]); beats=parsed.get("beats") if isinstance(parsed,dict) else None
         if not isinstance(beats,list) or len(beats)<count:raise ValueError("invalid scene beats")
         fixed="cinematic, consistent color palette, same art style across all scenes; cohesive editorial illustration, no text, no lettering, no logos"
         prompts=[]
+        selected_model=answer["model"]
         for beat in beats[:count]:
-            r=client.models.generate_content(model="gemini-2.0-flash",contents=f"Write one detailed image-generation prompt for this scene. Retain visual continuity. Fixed style: {fixed}. Scene: {str(beat)[:1000]}")
-            prompts.append(f"{fixed}. {str(getattr(r,'text','') or '').strip()}")
+            prompt_result=_gemini_generate_content(
+                f"Write one detailed image-generation prompt for this scene. Retain visual continuity. Fixed style: {fixed}. Scene: {str(beat)[:1000]}",
+                scope="/generate-auto image prompt"
+            )
+            total_attempts += prompt_result["attempts"]
+            selected_model=prompt_result["model"]
+            prompts.append(f"{fixed}. {prompt_result['text']}")
         if any(len(p)<len(fixed)+5 for p in prompts):raise ValueError("missing prompts")
         aspect={"16-9":"16:9","9-16":"9:16","1-1":"1:1"}.get(next((k for k,v in {"16-9":(1280,720),"9-16":(720,1280),"1-1":(720,720)}.items() if v==(width,height)),"16-9"),"16:9")
         paths=[]
@@ -1164,9 +1180,12 @@ def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=No
             path=os.path.join(workdir,f"gemini-scene-{i+1}.png"); open(path,"wb").write(data)
             with PIL.Image.open(path) as image:image.verify()
             paths.append(path)
+        if metadata is not None: metadata.update({"source":"gemini","model":selected_model,"attempts":total_attempts})
         return paths
     except Exception as exc:
-        print(f"Warning: Gemini images failed ({type(exc).__name__}); placeholders will be used.",flush=True); return []
+        if metadata is not None: metadata.update({"source":"fallback","model":None,"attempts":total_attempts + getattr(exc,"_redcat_attempts",0)})
+        print(f"[/generate-auto] image prompts failed; fallback=true attempts={total_attempts + getattr(exc,'_redcat_attempts',0)} error={type(exc).__name__}; placeholders will be used.",flush=True)
+        return []
 
 
 @api.post("/generate-auto")
@@ -1206,10 +1225,11 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
                         f"tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. "
                         "Return only plain spoken script text, no title, Markdown, headings, or style labels.\n\n"
                         + examples_section)
-                script=await run_in_threadpool(_gemini_text,prompt)
+                auto_script_result=await run_in_threadpool(_gemini_generate_content,prompt,scope="/generate-auto script")
+                script=auto_script_result["text"]
                 if len(script)<20:raise ValueError("short script")
             except Exception as exc:
-                print(f"Warning: Auto Studio script fallback ({type(exc).__name__}).",flush=True); script=_local_script(text)
+                print(f"[/generate-auto] script fallback=true attempts={getattr(exc,'_redcat_attempts',0)} error={type(exc).__name__}",flush=True); script=_local_script(text)
     workdir=tempfile.mkdtemp(prefix="redcat-auto-"); output=os.path.join(workdir,"redcat-auto-video.mp4"); ready=False
     try:
         original=os.path.join(workdir,"voice.mp3"); await edge_tts.Communicate(script,voice,pitch=f"{round(pitch):+d}Hz").save(original)
@@ -1221,13 +1241,18 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         _duration_guard(actual_duration,"/generate-auto")
         captions_data=await run_in_threadpool(_resolve_captions,captions_data,script,actual_duration,caption_language,gemini_api_key)
         width,height=_render_dimensions(ratio)
-        images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height,gemini_api_key)
+        auto_image_meta={}
+        images=await run_in_threadpool(_auto_images_from_gemini,script,actual_duration,workdir,width,height,gemini_api_key,auto_image_meta)
         if not images:images=_create_auto_placeholder_images(workdir,width,height)
         logo_path=None
         if logo is not None and logo.filename:
             logo_path=os.path.join(workdir,"logo"+Path(logo.filename).suffix); open(logo_path,"wb").write(await logo.read())
         await run_in_threadpool(_render_auto_video,sped,images,output,ratio,workdir,1.0,captions_data,logo_path,logo_position,logo_width,logo_opacity,watermark_text,watermark_font,watermark_size,watermark_position,watermark_opacity,watermark_color,logo_radius if logo_radius is not None else logo_corner_radius)
-        response_headers={}
+        response_headers={
+            "X-Gemini-Source": auto_image_meta.get("source","fallback"),
+            "X-Gemini-Model": auto_image_meta.get("model") or "",
+            "X-Gemini-Attempts": str(auto_image_meta.get("attempts",0)),
+        }
         if selected_mode=="category":
             response_headers={"X-Script-Style-Id":resolved_style,"X-Script-Style-Name":SCRIPT_STYLES[resolved_style]["name"]}
         total_elapsed=time.monotonic()-request_started
