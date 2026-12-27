@@ -797,7 +797,10 @@ async def _transcribe_audio_bytes(raw, key, language="auto"):
 @api.post("/generate-ideas")
 async def generate_ideas(request:Request):
     f = await _request_fields(request)
-    gemini_key = _request_gemini_key(request, f)
+    # Request-provided keys take precedence; otherwise use the server environment key.
+    gemini_key = _request_gemini_key(request, f) or str(os.environ.get("GEMINI_API_KEY", "")).strip()[:512]
+    if not gemini_key:
+        print("Warning: /generate-ideas has no request Gemini key or GEMINI_API_KEY; using local fallback if generation is requested.", flush=True)
     category = str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]
     duration = str(f.get("duration") or "60s").strip()[:30]
     language = str(f.get("language") or "my").strip().lower()
@@ -806,44 +809,62 @@ async def generate_ideas(request:Request):
     style_block = SCRIPT_STYLES[style]
     style_data = _load_script_style_data(f.get("style_examples"))
     style_rules, example_text = _script_style_prompt_parts(style_data, category)
-    language_name = "English" if language in {"en", "english"} else "Burmese"
-    examples_section = ("Reference scripts for voice and pacing (do not copy wording):\n" + example_text + "\n\n") if example_text else ""
     prompt = (
-        "Return valid JSON only, with no Markdown fences or commentary, using exactly this shape: "
-        '{"ideas":[{"id":1,"title":"...","hook":"..."}]}. '
-        "Generate exactly 10 distinct, engaging documentary video title ideas. "
-        f"Write titles and hooks in {language_name}. Category/topic: {category!r}. "
-        f"Target video duration: {duration}. "
+        "You are Red Cat Studio's Burmese documentary title editor. Return valid JSON only, "
+        'with exactly this shape: {"ideas":[{"id":1,"title":"...","hook":"..."}]}. '
+        "Generate exactly 10 original, distinct, natural-sounding and highly engaging Burmese video titles "
+        "with a compelling Burmese hook for each. Do not use fill-in-the-blank formulas, repetitive "
+        "template phrasing, generic listicle wording, or simply prepend the category to a stock phrase. "
+        "Invent a specific angle, surprising detail, human story, useful insight, or meaningful question "
+        "that genuinely fits the topic. Do not fabricate factual claims about real people or events. "
+        f"Category/topic: {category!r}. Target video duration: {duration}. "
         f"Category guidance: tone={guidance['tone']}; hook patterns={guidance['hooks']}; "
         f"structure={guidance['structure']}; avoid={guidance['avoid']}; "
         f"category style rules={guidance['style_rules']}. "
         f"House style: {style_data.get('style_name') or 'Red Cat Myanmar Documentary Style'}. "
-        f"House style rules (JSON): {json.dumps(style_rules, ensure_ascii=False)}. "
-        "Match the house-style narrator tone, opening-hook patterns, pacing, sentence length, word choice, "
-        "and documentary storytelling voice. Make hooks specific and curiosity-building, not generic clickbait. "
+        f"Documentary style rules from assets/script_examples.json: {json.dumps(style_rules, ensure_ascii=False)}. "
+        "Reference scripts for narrator voice and pacing (learn the voice only; never copy their titles or wording): "
+        f"{example_text or 'No reference scripts supplied.'}. "
+        "Follow the documentary narrator tone, curiosity-led opening, concise spoken Burmese, "
+        "clear storytelling angle, and pacing appropriate to the requested duration. "
         f"Delivery style: {style_block['name']}; tone={style_block['tone']}; "
         f"rules={style_block['rules']}; avoid={style_block['avoid']}. "
-        "Each title must suit the selected category and be substantial enough for the requested duration. "
-        "Use concise hooks that explain the curiosity gap. Do not include extra keys."
+        "Every title and hook MUST be written in natural Burmese. Keep all 10 ideas meaningfully different. "
+        "Each hook should make the viewer curious about the specific story or insight. "
+        "Use integer ids 1 through 10, and include no keys other than ideas, id, title, and hook."
     )
-    try:
-        response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key)
-        data = _json_response(response_text)
-        raw = data.get("ideas") if isinstance(data, dict) else None
-        ideas = []
-        if isinstance(raw, list):
-            for index, item in enumerate(raw[:10]):
-                if isinstance(item, dict) and str(item.get("title", "")).strip():
-                    ideas.append({
-                        "id": index + 1,
-                        "title": str(item["title"]).strip()[:300],
-                        "hook": str(item.get("hook", "")).strip()[:500],
-                    })
-        if len(ideas) != 10:
-            raise ValueError("Gemini response did not contain 10 valid ideas")
-        return {"ideas": ideas, "style": style, "script_style": _style_metadata(style)}
-    except Exception as exc:
-        print(f"Warning: ideas fell back locally ({type(exc).__name__}).", flush=True)
+    ideas = None
+    if gemini_key and genai is not None:
+        print("[/generate-ideas] Calling Gemini via google-genai SDK.", flush=True)
+        try:
+            response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key)
+            data = _json_response(response_text)
+            raw = data.get("ideas") if isinstance(data, dict) else None
+            parsed = []
+            if isinstance(raw, list) and len(raw) == 10:
+                for index, item in enumerate(raw):
+                    if not isinstance(item, dict):
+                        raise ValueError("Gemini idea is not an object")
+                    title = str(item.get("title", "")).strip()
+                    hook = str(item.get("hook", "")).strip()
+                    if not title or not hook:
+                        raise ValueError("Gemini idea is missing title or hook")
+                    parsed.append({"id": index + 1, "title": title[:300], "hook": hook[:500]})
+                # Reject responses that are clearly template repetitions.
+                normalized_titles = {re.sub(r"\\s+", " ", idea["title"].lower()).strip() for idea in parsed}
+                if len(normalized_titles) != 10:
+                    raise ValueError("Gemini returned duplicate titles")
+                ideas = parsed
+                print("[/generate-ideas] Gemini returned 10 valid ideas.", flush=True)
+            else:
+                raise ValueError("Gemini response did not contain exactly 10 ideas")
+        except Exception as exc:
+            print(f"[/generate-ideas] Gemini failed; using local fallback ({type(exc).__name__}).", flush=True)
+    else:
+        reason = "missing API key" if not gemini_key else "google-genai SDK unavailable"
+        print(f"[/generate-ideas] Gemini not called ({reason}); using local fallback.", flush=True)
+    if ideas is not None:
+        return {"ideas": ideas, "source": "gemini", "style": style, "script_style": _style_metadata(style)}
         subject = category if category else "ဒီအကြောင်းအရာ"
         fallback_titles = [
             f"{subject} အကြောင်း သင်မသိသေးတဲ့ အရေးကြီးဆုံးအချက် ၅ ချက်",
@@ -862,6 +883,7 @@ async def generate_ideas(request:Request):
                 {"id": index + 1, "title": title, "hook": IDEA_FALLBACKS[index][1]}
                 for index, title in enumerate(fallback_titles)
             ],
+            "source": "fallback",
             "style": style,
             "script_style": _style_metadata(style),
         }
