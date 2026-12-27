@@ -812,17 +812,115 @@ async def generate_ideas(request:Request):
         return {"ideas":[{"id":i+1,"title":t,"hook":h} for i,(t,h) in enumerate(IDEA_FALLBACKS)],"style":style,"script_style":_style_metadata(style)}
 
 
+
+# Update assets/script_examples.json to add/edit reference scripts and style_rules;
+# no Python changes are needed when refining the house style.
+_SCRIPT_EXAMPLES_PATH = Path(__file__).resolve().parent / "assets" / "script_examples.json"
+_SCRIPT_EXAMPLES_WARNED = False
+_SCRIPT_EXAMPLE_CHAR_LIMIT = 1800
+
+
+def _load_script_style_data(raw_override=None):
+    """Load house-style data, or validate and use a request-supplied JSON override."""
+    global _SCRIPT_EXAMPLES_WARNED
+    if raw_override not in (None, ""):
+        try:
+            data = json.loads(raw_override) if isinstance(raw_override, str) else raw_override
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="style_examples must contain valid JSON.") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("examples", []), list):
+            raise HTTPException(status_code=422, detail="style_examples must be a JSON object with an examples array.")
+        if "style_rules" in data and not isinstance(data["style_rules"], dict):
+            raise HTTPException(status_code=422, detail="style_examples.style_rules must be a JSON object.")
+        return data
+    try:
+        with _SCRIPT_EXAMPLES_PATH.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict) or not isinstance(data.get("examples", []), list):
+            raise ValueError("expected an object with an examples array")
+        if "style_rules" in data and not isinstance(data["style_rules"], dict):
+            raise ValueError("style_rules must be an object")
+        return data
+    except FileNotFoundError:
+        if not _SCRIPT_EXAMPLES_WARNED:
+            logging.getLogger("redcat.scripts").warning(
+                "Script style examples file is missing; generation will continue without few-shot examples."
+            )
+            _SCRIPT_EXAMPLES_WARNED = True
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        if not _SCRIPT_EXAMPLES_WARNED:
+            logging.getLogger("redcat.scripts").warning(
+                "Could not load script style examples (%s); generation will continue without them.",
+                type(exc).__name__,
+            )
+            _SCRIPT_EXAMPLES_WARNED = True
+    return {"style_name": "", "style_rules": {}, "examples": []}
+
+
+def _script_style_prompt_parts(data, category):
+    rules = data.get("style_rules") if isinstance(data.get("style_rules"), dict) else {}
+    examples = data.get("examples") if isinstance(data.get("examples"), list) else []
+    normalized_category = str(category or "").strip().casefold()
+    valid = [
+        item for item in examples
+        if isinstance(item, dict)
+        and str(item.get("script") or "").strip()
+        and isinstance(item.get("title", ""), str)
+        and isinstance(item.get("category", ""), str)
+    ]
+    matching = [item for item in valid if item.get("category", "").strip().casefold() == normalized_category]
+    other = [item for item in valid if item not in matching]
+    selected = (matching + other)[:5]
+    example_blocks = []
+    for index, item in enumerate(selected, 1):
+        script = str(item.get("script") or "").strip()
+        if len(script) > _SCRIPT_EXAMPLE_CHAR_LIMIT:
+            script = script[:_SCRIPT_EXAMPLE_CHAR_LIMIT].rsplit(" ", 1)[0] + "…"
+        example_blocks.append(
+            f"REFERENCE {index} | category={item.get('category', '')} | title={item.get('title', '')}\n{script}"
+        )
+    return rules, "\n\n".join(example_blocks)
+
+
 @api.post("/generate-script")
 async def generate_script(request:Request):
     f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
     if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
     style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
     guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
-    chars=max(50,int(_duration_seconds(duration)*2.5)); prompt=(f"Write useful, engaging narration for title {title!r} in category/topic {category!r}. Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Duration {duration}, about {chars} Burmese characters (2.5 characters per second). Delivery style ({style_block['name']}): tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. Delivery style controls the voice and overrides conflicting category tone, while category structure and hooks remain in control. Return only plain spoken script text: no title, markdown, headings, or style labels.")
+    style_data=_load_script_style_data(f.get("style_examples"))
+    style_rules, example_text=_script_style_prompt_parts(style_data, category)
+    language=str(f.get("language") or f.get("script_language") or "my").strip().lower()
+    language_name="English" if language in {"en","english"} else "Burmese"
+    chars=max(50,int(_duration_seconds(duration)*2.5))
+    style_prefix=(
+        f"House style: {style_data.get('style_name') or 'Red Cat Myanmar Documentary Style'}. "
+        f"Style rules (JSON): {json.dumps(style_rules, ensure_ascii=False)}. "
+        "Follow these rules for tone, opening, structure, sentence length, word choice, and ending. "
+        "Use the reference scripts as few-shot demonstrations of voice and pacing. "
+        "Do not copy any reference sentence verbatim; create original narration for the requested topic. "
+        "Avoid academic/formal news tone, bullet points, Markdown headings, long sentences, and excessive English. "
+        "Return plain spoken text only, with no Markdown or headings."
+    )
+    examples_section=("Reference scripts:\n" + example_text + "\n\n") if example_text else ""
+    task_prompt=(
+        f"Task: Write a useful, engaging {language_name} documentary narration for title {title!r} "
+        f"in category/topic {category!r}. Duration {duration}, approximately {chars} characters. "
+        f"Category guidance: tone={guidance['tone']}; hooks={guidance['hooks']}; "
+        f"structure={guidance['structure']}; avoid={guidance['avoid']}; "
+        f"category style rules={guidance['style_rules']}. "
+        f"Delivery style ({style_block['name']}): tone={style_block['tone']}; "
+        f"rules={style_block['rules']}; avoid={style_block['avoid']}. "
+        "Keep the requested category and delivery-style constraints while prioritizing the house style."
+    )
+    prompt=style_prefix + "\n\n" + examples_section + task_prompt
     try:
         text=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)
         if len(text)<20:raise ValueError("script too short")
+        text=re.sub(r"^\s*```(?:text|markdown)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE).strip()
         return {"script":text,"style":style,"script_style":_style_metadata(style)}
+    except HTTPException:
+        raise
     except Exception as exc:
         print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title),"style":style,"script_style":_style_metadata(style)}
 
