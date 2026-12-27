@@ -151,19 +151,21 @@ def _gemini_error_diagnostics(exc, request_key=None):
     message = getattr(exc, "message", None)
     details = getattr(exc, "details", None)
     response_json = getattr(exc, "response_json", None)
-    raw = str(exc)
-    for secret in (key,):
-        if secret:
-            raw = raw.replace(secret, "[REDACTED_API_KEY]")
-            if isinstance(message, str):
-                message = message.replace(secret, "[REDACTED_API_KEY]")
-            if isinstance(details, str):
-                details = details.replace(secret, "[REDACTED_API_KEY]")
+    def redact(value):
+        if isinstance(value, str):
+            return value.replace(key, "[REDACTED_API_KEY]") if key else value
+        if isinstance(value, dict):
+            return {str(name): redact(item) for name, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [redact(item) for item in value]
+        return value
+
+    raw = redact(str(exc))
     return {
         "exception": type(exc).__name__,
         "status_code": status,
-        "message": message or raw,
-        "details": details if details is not None else response_json,
+        "message": redact(message) or raw,
+        "details": redact(details if details is not None else response_json),
         "full_error": raw,
     }
 
