@@ -851,7 +851,7 @@ async def generate_ideas(request:Request):
                         raise ValueError("Gemini idea is missing title or hook")
                     parsed.append({"id": index + 1, "title": title[:300], "hook": hook[:500]})
                 # Reject responses that are clearly template repetitions.
-                normalized_titles = {re.sub(r"\\s+", " ", idea["title"].lower()).strip() for idea in parsed}
+                normalized_titles = {re.sub(r"\s+", " ", idea["title"].lower()).strip() for idea in parsed}
                 if len(normalized_titles) != 10:
                     raise ValueError("Gemini returned duplicate titles")
                 ideas = parsed
@@ -865,28 +865,28 @@ async def generate_ideas(request:Request):
         print(f"[/generate-ideas] Gemini not called ({reason}); using local fallback.", flush=True)
     if ideas is not None:
         return {"ideas": ideas, "source": "gemini", "style": style, "script_style": _style_metadata(style)}
-        subject = category if category else "ဒီအကြောင်းအရာ"
-        fallback_titles = [
-            f"{subject} အကြောင်း သင်မသိသေးတဲ့ အရေးကြီးဆုံးအချက် ၅ ချက်",
-            f"{subject} ရဲ့ နောက်ကွယ်က လူသိနည်းတဲ့ ဇာတ်လမ်း",
-            f"{subject} ကို ပြောင်းလဲစေခဲ့တဲ့ အရေးကြီးသော အလှည့်အပြောင်း",
-            f"{subject} မှာ လူအများ လုပ်မိနေတဲ့ အမှား ၃ ခု",
-            f"{subject} အောင်မြင်ဖို့ ဘယ်လို မဟာဗျူဟာ လိုအပ်သလဲ",
-            f"{subject} ကို စတင်သူတိုင်း သိထားသင့်တဲ့ အချက်များ",
-            f"{subject} နဲ့ပတ်သက်ပြီး သင်ယုံနိုင်ပါ့မလား",
-            f"{subject} ရဲ့ အနာဂတ်ကို ပြောင်းလဲနိုင်မယ့် အခွင့်အလမ်း",
-            f"{subject} အကြောင်း အံ့ဩစရာ အမှန်တရား ၅ ခု",
-            f"{subject} ကနေ သင်ယူနိုင်တဲ့ လက်တွေ့ဘဝ သင်ခန်းစာ",
-        ]
-        return {
-            "ideas": [
-                {"id": index + 1, "title": title, "hook": IDEA_FALLBACKS[index][1]}
-                for index, title in enumerate(fallback_titles)
-            ],
-            "source": "fallback",
-            "style": style,
-            "script_style": _style_metadata(style),
-        }
+    subject = category if category else "ဒီအကြောင်းအရာ"
+    fallback_titles = [
+        f"{subject} အကြောင်း သင်မသိသေးတဲ့ အရေးကြီးဆုံးအချက် ၅ ချက်",
+        f"{subject} ရဲ့ နောက်ကွယ်က လူသိနည်းတဲ့ ဇာတ်လမ်း",
+        f"{subject} ကို ပြောင်းလဲစေခဲ့တဲ့ အရေးကြီးသော အလှည့်အပြောင်း",
+        f"{subject} မှာ လူအများ လုပ်မိနေတဲ့ အမှား ၃ ခု",
+        f"{subject} အောင်မြင်ဖို့ ဘယ်လို မဟာဗျူဟာ လိုအပ်သလဲ",
+        f"{subject} ကို စတင်သူတိုင်း သိထားသင့်တဲ့ အချက်များ",
+        f"{subject} နဲ့ပတ်သက်ပြီး သင်ယုံနိုင်ပါ့မလား",
+        f"{subject} ရဲ့ အနာဂတ်ကို ပြောင်းလဲနိုင်မယ့် အခွင့်အလမ်း",
+        f"{subject} အကြောင်း အံ့ဩစရာ အမှန်တရား ၅ ခု",
+        f"{subject} ကနေ သင်ယူနိုင်တဲ့ လက်တွေ့ဘဝ သင်ခန်းစာ",
+    ]
+    return {
+        "ideas": [
+            {"id": index + 1, "title": title, "hook": IDEA_FALLBACKS[index][1]}
+            for index, title in enumerate(fallback_titles)
+        ],
+        "source": "fallback",
+        "style": style,
+        "script_style": _style_metadata(style),
+    }
 
 
 
