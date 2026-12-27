@@ -42,8 +42,10 @@ if not hasattr(PIL.Image, "ANTIALIAS"):
     PIL.Image.ANTIALIAS = PIL.Image.Resampling.LANCZOS if hasattr(PIL.Image, "Resampling") else PIL.Image.LANCZOS
 try:  # Optional dependency: startup and local fallbacks work without it.
     from google import genai
+    from google.genai.errors import ClientError as GeminiClientError
 except ImportError:  # pragma: no cover - deployment-dependent
     genai = None
+    GeminiClientError = ()
 
 api = FastAPI()
 
@@ -902,10 +904,15 @@ async def generate_ideas(request:Request):
                 print("[/generate-ideas] Gemini returned 10 valid ideas.", flush=True)
             else:
                 raise ValueError("Gemini response did not contain exactly 10 ideas")
+        except GeminiClientError as exc:
+            diagnostics = _gemini_error_diagnostics(exc, gemini_key)
+            reason = _gemini_error_reason(exc)
+            print(f"[/generate-ideas] Gemini ClientError: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+            print(f"[/generate-ideas] Using local fallback. Reason: {reason}", flush=True)
         except Exception as exc:
             diagnostics = _gemini_error_diagnostics(exc, gemini_key)
             reason = _gemini_error_reason(exc)
-            print(f"[/generate-ideas] Gemini ClientError/generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+            print(f"[/generate-ideas] Gemini generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
             print(f"[/generate-ideas] Using local fallback. Reason: {reason}", flush=True)
     else:
         reason = "No Gemini API key configured." if not gemini_key else "google-genai SDK unavailable."
@@ -1052,10 +1059,16 @@ async def generate_script(request:Request):
         return {"script":text,"source":"gemini","style":style,"script_style":_style_metadata(style)}
     except HTTPException:
         raise
+    except GeminiClientError as exc:
+        diagnostics = _gemini_error_diagnostics(exc, gemini_key)
+        fallback_reason = _gemini_error_reason(exc)
+        print(f"[/generate-script] Gemini ClientError: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+        print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
+        return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
     except Exception as exc:
         diagnostics = _gemini_error_diagnostics(exc, gemini_key)
         fallback_reason = _gemini_error_reason(exc)
-        print(f"[/generate-script] Gemini ClientError/generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+        print(f"[/generate-script] Gemini generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
         print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
         return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
 
