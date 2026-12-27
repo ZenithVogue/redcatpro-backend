@@ -977,7 +977,21 @@ async def generate_auto_video(gemini_api_key:Optional[str]=Form(None),mode:str=F
         if not script:
             try:
                 guidance=_category_guidance(text); style_block=SCRIPT_STYLES[resolved_style]
-                prompt=(f"Write an engaging, useful Burmese narration for category/topic {text!r}. Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Target duration {duration}, roughly 2.5 characters per second. Delivery style ({style_block['name']}): tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. Delivery style controls the voice and overrides conflicting category tone, while category structure and hooks remain in control. Return only plain spoken script text: no title, markdown, headings, or style labels.")
+                style_data=_load_script_style_data()
+                style_rules, example_text=_script_style_prompt_parts(style_data, text)
+                examples_section=("Reference scripts:\\n" + example_text + "\\n\\n") if example_text else ""
+                prompt=(f"House style: {style_data.get('style_name') or 'Red Cat Myanmar Documentary Style'}. "
+                        f"Style rules (JSON): {json.dumps(style_rules, ensure_ascii=False)}. "
+                        "Match the house-style tone, opening, structure, sentence length, word choice, and ending. "
+                        "Use reference scripts as few-shot examples; do not copy sentences verbatim. "
+                        "Avoid academic/formal news tone, bullets, Markdown headings, long sentences, and excessive English. "
+                        f"Write an engaging Burmese documentary narration for category/topic {text!r}. "
+                        f"Category skill: tone={guidance['tone']}; hooks={guidance['hooks']}; structure={guidance['structure']}; "
+                        f"avoid={guidance['avoid']}; style rules={guidance['style_rules']}. Target duration {duration}, "
+                        f"roughly 2.5 characters per second. Delivery style ({style_block['name']}): "
+                        f"tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. "
+                        "Return only plain spoken script text, no title, Markdown, headings, or style labels.\\n\\n"
+                        + examples_section)
                 script=await run_in_threadpool(_gemini_text,prompt)
                 if len(script)<20:raise ValueError("short script")
             except Exception as exc:
