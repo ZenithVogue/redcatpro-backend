@@ -125,15 +125,59 @@ def _gemini_client(request_key=None):
         return None
 
 
-def _gemini_text(prompt: str, model="gemini-2.0-flash", request_key=None) -> str:
+_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+
+
+def _gemini_text(prompt: str, model=None, request_key=None, config=None) -> str:
     client = _gemini_client(request_key)
     if client is None:
-        raise RuntimeError("Gemini unavailable")
-    response = client.models.generate_content(model=model, contents=prompt)
+        raise RuntimeError("Gemini unavailable: no API key or google-genai SDK")
+    request_args = {"model": model or _GEMINI_MODEL, "contents": prompt}
+    if config:
+        request_args["config"] = config
+    response = client.models.generate_content(**request_args)
     text = getattr(response, "text", None)
     if not text:
         raise RuntimeError("Gemini returned no text")
     return str(text).strip()
+
+
+def _gemini_error_diagnostics(exc, request_key=None):
+    """Return a detailed, credential-redacted SDK error for backend logs."""
+    key = str(request_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    message = getattr(exc, "message", None)
+    details = getattr(exc, "details", None)
+    response_json = getattr(exc, "response_json", None)
+    raw = str(exc)
+    for secret in (key,):
+        if secret:
+            raw = raw.replace(secret, "[REDACTED_API_KEY]")
+            if isinstance(message, str):
+                message = message.replace(secret, "[REDACTED_API_KEY]")
+            if isinstance(details, str):
+                details = details.replace(secret, "[REDACTED_API_KEY]")
+    return {
+        "exception": type(exc).__name__,
+        "status_code": status,
+        "message": message or raw,
+        "details": details if details is not None else response_json,
+        "full_error": raw,
+    }
+
+
+def _gemini_error_reason(exc):
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    message = str(exc).lower()
+    if status == 429 or any(token in message for token in ("429", "quota", "resource_exhausted", "rate limit")):
+        return "Gemini quota or rate limit reached."
+    if status in (401, 403) or any(token in message for token in ("unauthorized", "permission_denied", "api key not valid")):
+        return "Gemini rejected the API key or this project lacks generation permission."
+    if status == 404 or "not_found" in message or "model" in message and "not found" in message:
+        return "The configured Gemini model is unavailable; check GEMINI_MODEL."
+    if status == 400 or "invalid_argument" in message:
+        return "Gemini rejected the generation request or payload."
+    return "Gemini generation failed; see backend logs for the full redacted SDK error."
 
 
 def _json_response(text):
@@ -837,7 +881,7 @@ async def generate_ideas(request:Request):
     if gemini_key and genai is not None:
         print("[/generate-ideas] Calling Gemini via google-genai SDK.", flush=True)
         try:
-            response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key)
+            response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key, config={"response_mime_type": "application/json"})
             data = _json_response(response_text)
             raw = data.get("ideas") if isinstance(data, dict) else None
             parsed = []
@@ -859,9 +903,12 @@ async def generate_ideas(request:Request):
             else:
                 raise ValueError("Gemini response did not contain exactly 10 ideas")
         except Exception as exc:
-            print(f"[/generate-ideas] Gemini failed; using local fallback ({type(exc).__name__}).", flush=True)
+            diagnostics = _gemini_error_diagnostics(exc, gemini_key)
+            reason = _gemini_error_reason(exc)
+            print(f"[/generate-ideas] Gemini ClientError/generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+            print(f"[/generate-ideas] Using local fallback. Reason: {reason}", flush=True)
     else:
-        reason = "missing API key" if not gemini_key else "google-genai SDK unavailable"
+        reason = "No Gemini API key configured." if not gemini_key else "google-genai SDK unavailable."
         print(f"[/generate-ideas] Gemini not called ({reason}); using local fallback.", flush=True)
     if ideas is not None:
         return {"ideas": ideas, "source": "gemini", "style": style, "script_style": _style_metadata(style)}
@@ -878,12 +925,19 @@ async def generate_ideas(request:Request):
         f"{subject} အကြောင်း အံ့ဩစရာ အမှန်တရား ၅ ခု",
         f"{subject} ကနေ သင်ယူနိုင်တဲ့ လက်တွေ့ဘဝ သင်ခန်းစာ",
     ]
+    if not gemini_key:
+        fallback_reason = "No Gemini API key configured; set GEMINI_API_KEY or send gemini_api_key."
+    elif genai is None:
+        fallback_reason = "The google-genai SDK is not installed or unavailable."
+    else:
+        fallback_reason = reason if "reason" in locals() else "Gemini generation failed; see backend logs for details."
     return {
         "ideas": [
             {"id": index + 1, "title": title, "hook": IDEA_FALLBACKS[index][1]}
             for index, title in enumerate(fallback_titles)
         ],
         "source": "fallback",
+        "reason": fallback_reason,
         "style": style,
         "script_style": _style_metadata(style),
     }
@@ -961,7 +1015,7 @@ def _script_style_prompt_parts(data, category):
 
 @api.post("/generate-script")
 async def generate_script(request:Request):
-    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); title=str(f.get("title") or "").strip()[:500]; category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
+    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f) or str(os.environ.get("GEMINI_API_KEY", "")).strip()[:512]; title=str(f.get("title") or "").strip()[:500]; category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
     if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
     style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
     guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
@@ -995,11 +1049,15 @@ async def generate_script(request:Request):
         text=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)
         if len(text)<20:raise ValueError("script too short")
         text=re.sub(r"^\s*```(?:text|markdown)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE).strip()
-        return {"script":text,"style":style,"script_style":_style_metadata(style)}
+        return {"script":text,"source":"gemini","style":style,"script_style":_style_metadata(style)}
     except HTTPException:
         raise
     except Exception as exc:
-        print(f"Warning: script used local fallback ({type(exc).__name__}).",flush=True); return {"script":_local_script(category,title),"style":style,"script_style":_style_metadata(style)}
+        diagnostics = _gemini_error_diagnostics(exc, gemini_key)
+        fallback_reason = _gemini_error_reason(exc)
+        print(f"[/generate-script] Gemini ClientError/generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
+        print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
+        return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
 
 
 def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None):
