@@ -119,7 +119,7 @@ def _gemini_client(request_key=None):
             _GEMINI_WARNED = True
         return None
     try:
-        return genai.Client(api_key=key)
+        return genai.Client(api_key=key, http_options={"timeout": 30000})
     except Exception as exc:
         if not _GEMINI_WARNED:
             print(f"Warning: Gemini initialization failed ({type(exc).__name__}); local fallbacks will be used.", flush=True)
@@ -127,7 +127,68 @@ def _gemini_client(request_key=None):
         return None
 
 
-_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+_GEMINI_MODELS = list(dict.fromkeys(([ _GEMINI_MODEL ] if _GEMINI_MODEL else []) + [
+    "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.0-flash-lite"
+]))
+_GEMINI_RETRY_DELAYS = (2, 4, 8)
+_GEMINI_TIMEOUT_MS = 30000
+
+
+def _gemini_status(exc):
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        message = str(exc).lower()
+        for code in (503, 429, 400, 401, 403, 404):
+            if str(code) in message:
+                return code
+        return None
+
+
+def _gemini_retryable(exc):
+    status = _gemini_status(exc)
+    message = str(exc).lower()
+    return status in (429, 503) or any(token in message for token in (
+        "unavailable", "resource_exhausted", "too many requests", "rate limit"
+    ))
+
+
+def _gemini_generate_content(prompt, request_key=None, config=None, scope="Gemini"):
+    """Try each configured model, retrying transient overload/rate-limit errors."""
+    client = _gemini_client(request_key)
+    if client is None:
+        raise RuntimeError("Gemini unavailable: no API key or google-genai SDK")
+    total_attempts = 0
+    last_error = None
+    for model in _GEMINI_MODELS:
+        for attempt in range(1, len(_GEMINI_RETRY_DELAYS) + 2):
+            total_attempts += 1
+            try:
+                args = {"model": model, "contents": prompt}
+                if config:
+                    args["config"] = config
+                response = client.models.generate_content(**args)
+                result_text = str(getattr(response, "text", None) or "").strip()
+                if not result_text:
+                    raise RuntimeError("Gemini returned no text")
+                print(f"[{scope}] model={model} attempt={attempt} status=success source=gemini", flush=True)
+                return {"text": result_text, "model": model, "attempts": total_attempts}
+            except Exception as exc:
+                last_error = exc
+                status = _gemini_status(exc)
+                print(f"[{scope}] model={model} attempt={attempt} status={status or 'error'} error={type(exc).__name__}", flush=True)
+                if not _gemini_retryable(exc):
+                    raise
+                if attempt <= len(_GEMINI_RETRY_DELAYS):
+                    delay = min(_GEMINI_RETRY_DELAYS[attempt - 1], 10)
+                    print(f"[{scope}] transient Gemini error; retrying in {delay}s", flush=True)
+                    time.sleep(delay)
+                else:
+                    print(f"[{scope}] model={model} exhausted retries; trying next model", flush=True)
+    print(f"[{scope}] all Gemini models exhausted; fallback=true attempts={total_attempts}", flush=True)
+    raise last_error or RuntimeError("All Gemini models failed")
 
 
 def _gemini_text(prompt: str, model=None, request_key=None, config=None) -> str:
@@ -885,8 +946,8 @@ async def generate_ideas(request:Request):
     if gemini_key and genai is not None:
         print("[/generate-ideas] Calling Gemini via google-genai SDK.", flush=True)
         try:
-            response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key, config={"response_mime_type": "application/json"})
-            data = _json_response(response_text)
+            gemini_result = await run_in_threadpool(_gemini_generate_content, prompt, request_key=gemini_key, config={"response_mime_type": "application/json"}, scope="/generate-ideas")
+            data = _json_response(gemini_result["text"])
             raw = data.get("ideas") if isinstance(data, dict) else None
             parsed = []
             if isinstance(raw, list) and len(raw) == 10:
@@ -920,7 +981,7 @@ async def generate_ideas(request:Request):
         reason = "No Gemini API key configured." if not gemini_key else "google-genai SDK unavailable."
         print(f"[/generate-ideas] Gemini not called ({reason}); using local fallback.", flush=True)
     if ideas is not None:
-        return {"ideas": ideas, "source": "gemini", "style": style, "script_style": _style_metadata(style)}
+        return {"ideas": ideas, "source": "gemini", "model": gemini_result["model"], "attempts": gemini_result["attempts"], "style": style, "script_style": _style_metadata(style)}
     subject = category if category else "ဒီအကြောင်းအရာ"
     fallback_titles = [
         f"{subject} အကြောင်း သင်မသိသေးတဲ့ အရေးကြီးဆုံးအချက် ၅ ချက်",
@@ -946,6 +1007,8 @@ async def generate_ideas(request:Request):
             for index, title in enumerate(fallback_titles)
         ],
         "source": "fallback",
+        "model": None,
+        "attempts": gemini_result["attempts"] if "gemini_result" in locals() else 0,
         "reason": fallback_reason,
         "style": style,
         "script_style": _style_metadata(style),
@@ -1055,10 +1118,11 @@ async def generate_script(request:Request):
     )
     prompt=style_prefix + "\n\n" + examples_section + task_prompt
     try:
-        text=await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)
+        gemini_result=await run_in_threadpool(_gemini_generate_content,prompt,request_key=gemini_key,scope="/generate-script")
+        text=gemini_result["text"]
         if len(text)<20:raise ValueError("script too short")
         text=re.sub(r"^\s*```(?:text|markdown)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE).strip()
-        return {"script":text,"source":"gemini","style":style,"script_style":_style_metadata(style)}
+        return {"script":text,"source":"gemini","model":gemini_result["model"],"attempts":gemini_result["attempts"],"style":style,"script_style":_style_metadata(style)}
     except HTTPException:
         raise
     except GeminiClientError as exc:
@@ -1066,7 +1130,7 @@ async def generate_script(request:Request):
         fallback_reason = _gemini_error_reason(exc)
         print(f"[/generate-script] Gemini ClientError: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
         print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
-        return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
+        return {"script":_local_script(category,title),"source":"fallback","model":None,"attempts":gemini_result["attempts"] if "gemini_result" in locals() else 0,"reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
     except Exception as exc:
         diagnostics = _gemini_error_diagnostics(exc, gemini_key)
         fallback_reason = _gemini_error_reason(exc)
