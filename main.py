@@ -96,7 +96,7 @@ async def google_callback(code: str = "", state: str = "", error: str = ""):
     except Exception as exc:
         print(f"Google OAuth exchange failed ({type(exc).__name__}).",flush=True)
         raise HTTPException(status_code=502, detail="Google sign-in could not be completed. Please try again.") from exc
-app = CORSMiddleware(app=api, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+app = CORSMiddleware(app=api, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Gemini-Source", "X-Gemini-Model", "X-Gemini-Attempts", "X-Script-Style-Id", "X-Script-Style-Name"])
 _GEMINI_WARNED = False
 _FONT_WARNINGS = set()
 _RECEIPT_MAX_BYTES = 10 * 1024 * 1024
@@ -149,8 +149,13 @@ def _gemini_status(exc):
 
 def _gemini_retryable(exc):
     status = _gemini_status(exc)
+    # Explicit client/config errors must never enter the retry/failover loop.
+    if status in (400, 401, 403, 404):
+        return False
+    if status is not None:
+        return status in (429, 503)
     message = str(exc).lower()
-    return status in (429, 503) or any(token in message for token in (
+    return any(token in message for token in (
         "unavailable", "resource_exhausted", "too many requests", "rate limit"
     ))
 
