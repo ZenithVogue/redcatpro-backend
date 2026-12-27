@@ -796,20 +796,75 @@ async def _transcribe_audio_bytes(raw, key, language="auto"):
 
 @api.post("/generate-ideas")
 async def generate_ideas(request:Request):
-    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f); category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]; language=str(f.get("language") or "my")
-    style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
-    guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
-    prompt=("Return valid JSON only: {\"ideas\":[{\"id\":1,\"title\":\"...\",\"hook\":\"...\"}]}. Generate exactly 10 concise, engaging, useful video headlines in the preferred language. " f"Category/topic: {category}; category guidance: tone={guidance['tone']}; hook patterns={guidance['hooks']}; structure={guidance['structure']}; avoid={guidance['avoid']}; category style rules={guidance['style_rules']}. Duration: {duration}; preferred language: {language}. Delivery style: {style_block['name']}; tone={style_block['tone']}; rules={style_block['rules']}; avoid={style_block['avoid']}. The selected delivery style controls voice and overrides any conflicting category tone, while category structure and hooks remain in control. Make all 10 idea titles reflect the delivery style.")
+    f = await _request_fields(request)
+    gemini_key = _request_gemini_key(request, f)
+    category = str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]
+    duration = str(f.get("duration") or "60s").strip()[:30]
+    language = str(f.get("language") or "my").strip().lower()
+    style = _resolve_script_style(f.get("style") or f.get("script_style"), category, duration)
+    guidance = _category_guidance(category)
+    style_block = SCRIPT_STYLES[style]
+    style_data = _load_script_style_data(f.get("style_examples"))
+    style_rules, example_text = _script_style_prompt_parts(style_data, category)
+    language_name = "English" if language in {"en", "english"} else "Burmese"
+    examples_section = ("Reference scripts for voice and pacing (do not copy wording):\n" + example_text + "\n\n") if example_text else ""
+    prompt = (
+        "Return valid JSON only, with no Markdown fences or commentary, using exactly this shape: "
+        '{"ideas":[{"id":1,"title":"...","hook":"..."}]}. '
+        "Generate exactly 10 distinct, engaging documentary video title ideas. "
+        f"Write titles and hooks in {language_name}. Category/topic: {category!r}. "
+        f"Target video duration: {duration}. "
+        f"Category guidance: tone={guidance['tone']}; hook patterns={guidance['hooks']}; "
+        f"structure={guidance['structure']}; avoid={guidance['avoid']}; "
+        f"category style rules={guidance['style_rules']}. "
+        f"House style: {style_data.get('style_name') or 'Red Cat Myanmar Documentary Style'}. "
+        f"House style rules (JSON): {json.dumps(style_rules, ensure_ascii=False)}. "
+        "Match the house-style narrator tone, opening-hook patterns, pacing, sentence length, word choice, "
+        "and documentary storytelling voice. Make hooks specific and curiosity-building, not generic clickbait. "
+        f"Delivery style: {style_block['name']}; tone={style_block['tone']}; "
+        f"rules={style_block['rules']}; avoid={style_block['avoid']}. "
+        "Each title must suit the selected category and be substantial enough for the requested duration. "
+        "Use concise hooks that explain the curiosity gap. Do not include extra keys."
+    )
     try:
-        data=_json_response(await run_in_threadpool(_gemini_text,prompt,request_key=gemini_key)); raw=data.get("ideas") if isinstance(data,dict) else None; ideas=[]
-        if isinstance(raw,list):
-            for i,item in enumerate(raw[:10]):
-                if isinstance(item,dict) and str(item.get("title","")).strip():ideas.append({"id":item.get("id",i+1),"title":str(item["title"]).strip(),"hook":str(item.get("hook","")).strip()})
-        if len(ideas)!=10:raise ValueError("Gemini response did not contain 10 ideas")
-        return {"ideas":ideas,"style":style,"script_style":_style_metadata(style)}
+        response_text = await run_in_threadpool(_gemini_text, prompt, request_key=gemini_key)
+        data = _json_response(response_text)
+        raw = data.get("ideas") if isinstance(data, dict) else None
+        ideas = []
+        if isinstance(raw, list):
+            for index, item in enumerate(raw[:10]):
+                if isinstance(item, dict) and str(item.get("title", "")).strip():
+                    ideas.append({
+                        "id": index + 1,
+                        "title": str(item["title"]).strip()[:300],
+                        "hook": str(item.get("hook", "")).strip()[:500],
+                    })
+        if len(ideas) != 10:
+            raise ValueError("Gemini response did not contain 10 valid ideas")
+        return {"ideas": ideas, "style": style, "script_style": _style_metadata(style)}
     except Exception as exc:
-        print(f"Warning: ideas fell back locally ({type(exc).__name__}).",flush=True)
-        return {"ideas":[{"id":i+1,"title":t,"hook":h} for i,(t,h) in enumerate(IDEA_FALLBACKS)],"style":style,"script_style":_style_metadata(style)}
+        print(f"Warning: ideas fell back locally ({type(exc).__name__}).", flush=True)
+        subject = category if category else "ဒီအကြောင်းအရာ"
+        fallback_titles = [
+            f"{subject} အကြောင်း သင်မသိသေးတဲ့ အရေးကြီးဆုံးအချက် ၅ ချက်",
+            f"{subject} ရဲ့ နောက်ကွယ်က လူသိနည်းတဲ့ ဇာတ်လမ်း",
+            f"{subject} ကို ပြောင်းလဲစေခဲ့တဲ့ အရေးကြီးသော အလှည့်အပြောင်း",
+            f"{subject} မှာ လူအများ လုပ်မိနေတဲ့ အမှား ၃ ခု",
+            f"{subject} အောင်မြင်ဖို့ ဘယ်လို မဟာဗျူဟာ လိုအပ်သလဲ",
+            f"{subject} ကို စတင်သူတိုင်း သိထားသင့်တဲ့ အချက်များ",
+            f"{subject} နဲ့ပတ်သက်ပြီး သင်ယုံနိုင်ပါ့မလား",
+            f"{subject} ရဲ့ အနာဂတ်ကို ပြောင်းလဲနိုင်မယ့် အခွင့်အလမ်း",
+            f"{subject} အကြောင်း အံ့ဩစရာ အမှန်တရား ၅ ခု",
+            f"{subject} ကနေ သင်ယူနိုင်တဲ့ လက်တွေ့ဘဝ သင်ခန်းစာ",
+        ]
+        return {
+            "ideas": [
+                {"id": index + 1, "title": title, "hook": IDEA_FALLBACKS[index][1]}
+                for index, title in enumerate(fallback_titles)
+            ],
+            "style": style,
+            "script_style": _style_metadata(style),
+        }
 
 
 
