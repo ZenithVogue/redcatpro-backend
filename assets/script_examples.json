@@ -1,0 +1,64 @@
+{
+  "style_name": "Red Cat Myanmar Documentary Style",
+  "style_rules": {
+    "tone": "စကားပြောဟန် documentary narrator — ရင်းနှီးသော်လည်း တည်ကြည်၊ စိတ်ဝင်စားဖွယ်",
+    "opening": "မေးခွန်း၊ အံ့ဩစရာဂဏန်း၊ 'သင်ယုံနိုင်ပါ့လား' သို့မဟုတ် 'ဒီနေ့...' ဖြင့် စတင်",
+    "structure": [
+      "Hook (မေးခွန်း/အံ့ဩစရာ)",
+      "Background (နောက်ခံအကြောင်းအရာ)",
+      "Turning point (အဓိကအလှည့်အပြောင်း)",
+      "Conflict / Challenge (အခက်အခဲ၊ ပြိုင်ဘက်၊ စိန်ခေါ်မှု)",
+      "Strategy (မဟာဗျူဟာ၊ ဖြေရှင်းနည်း)",
+      "Result (ရလဒ်၊ အောင်မြင်မှု)",
+      "Lesson (သင်ခန်းစာ)",
+      "CTA (comment + subscribe)"
+    ],
+    "sentence_length": "တိုတို — တစ်ကြောင်းကို အဓိပ္ပာယ်တစ်ခုပဲ၊ စကားပြောသလို",
+    "word_choice": "'သူ', 'ဒါပေမယ့်', 'ဒီနေရာမှာ', 'စဉ်းစားကြည့်ပါ', 'သင်ယုံနိုင်ပါ့လား', 'ဒီနေ့'",
+    "ending": "သင်ခန်းစာ + comment ဖိတ်ခေါ်ချက် + subscribe CTA",
+    "avoid": [
+      "Academic / formal news tone",
+      "Bullet points",
+      "Markdown headings",
+      "ရှည်လျားသော စာကြောင်းများ",
+      "အင်္ဂလိပ်စကားလုံး များလွန်းခြင်း"
+    ]
+  },
+  "examples": [
+    {
+      "category": "business",
+      "title": "အင်ဂျင်နီယာတစ်ယောက် မြန်မာ့ (Grand Royal) Whisky အင်ပါယာကို ဘယ်လိုတည်ဆောက်ခဲ့သလဲ",
+      "script": ""
+    },
+    {
+      "category": "business",
+      "title": "ဘာမှမရှိဘဲ ဂျပန်ကပြန်လာပြီး မြန်မာပြည်ကို သိမ်းပိုက်ခဲ့သူ",
+      "script": ""
+    },
+    {
+      "category": "story",
+      "title": "မြန်မာပြည်ရဲ့ အကြောက်ရဆုံး ဘီလီယံနာ ဘယ်လို အင်ပါယာ တည်ဆောက်ခဲ့လဲ",
+      "script": ""
+    },
+    {
+      "category": "business",
+      "title": "ဘိလပ်မြေရောင်းရာကနေ PRO 1 လုပ်ငန်းကြီးဖြစ်လာတဲ့အထိ ဘယ်လိုဖြစ်လာတာလဲ",
+      "script": ""
+    },
+    {
+      "category": "education",
+      "title": "Business, Finance, Economics ၃ခုလုံးကို ၉ မိနစ်အတွင်းနဲ့ ရှင်းပြမယ်",
+      "script": ""
+    },
+    {
+      "category": "history",
+      "title": "ဖုန်းမရှိတဲ့ ရှေးခေတ်လူတွေ ဘယ်လို ပျော်ခဲ့ကြလဲ (အံ့သြစရာ အပျော်အပါးများ)",
+      "script": ""
+    },
+    {
+      "category": "education",
+      "title": "မတရားဘူးလို့ထင်ရလောက်အောင် အရာရာတိုင်းကို သင်ယူနည်း",
+      "script": ""
+    }
+  ]
+}
