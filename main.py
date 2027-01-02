@@ -1028,7 +1028,43 @@ async def generate_ideas(request:Request):
 # Update assets/script_examples.json to add/edit reference scripts and style_rules;
 # no Python changes are needed when refining the house style.
 _SCRIPT_EXAMPLES_PATH = Path(__file__).resolve().parent / "assets" / "script_examples.json"
+_NICHE_SKILLS_PATH = Path(__file__).resolve().parent / "assets" / "niche_skills.json"
 _SCRIPT_EXAMPLES_WARNED = False
+
+
+def _niche_chars_per_second(category):
+    """Return a validated per-niche narration rate, defaulting to 2.5 chars/sec."""
+    default_rate = 2.5
+    try:
+        with _NICHE_SKILLS_PATH.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            return default_rate
+        rate = data.get("default_target_chars_per_sec", default_rate)
+        niches = data.get("niches", {})
+        if isinstance(niches, dict):
+            normalized = str(category or "").strip().casefold()
+            for name, settings in niches.items():
+                if str(name).strip().casefold() == normalized and isinstance(settings, dict):
+                    rate = settings.get("target_chars_per_sec", rate)
+                    break
+        rate = float(rate)
+        return rate if 0.5 <= rate <= 10 else default_rate
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return default_rate
+
+
+def _script_length_prompt(action, target_chars, minimum, maximum, duration, script):
+    if action == "expand":
+        instruction = "Expand this script with useful examples, details, and explanations. Preserve its hook and key points."
+    else:
+        instruction = "Trim this script by removing repetition and less important detail. Preserve its hook and key points."
+    return (
+        f"{instruction} Return only the revised Burmese narration. It must contain about {target_chars} Burmese characters "
+        f"for a duration of {duration}. Do not go below {minimum} or exceed {maximum} characters. "
+        "Count Burmese characters including spaces and punctuation; expand or trim until the script fits the target.\n\n"
+        f"Current script ({len(script)} characters):\n{script}"
+    )
 _SCRIPT_EXAMPLE_CHAR_LIMIT = 1800
 
 
@@ -1096,15 +1132,25 @@ def _script_style_prompt_parts(data, category):
 
 @api.post("/generate-script")
 async def generate_script(request:Request):
-    f=await _request_fields(request); gemini_key=_request_gemini_key(request, f) or str(os.environ.get("GEMINI_API_KEY", "")).strip()[:512]; title=str(f.get("title") or "").strip()[:500]; category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]; duration=str(f.get("duration") or "60s")[:30]
-    if not title:raise HTTPException(status_code=422,detail="Title must not be empty.")
+    f=await _request_fields(request)
+    gemini_key=_request_gemini_key(request, f) or str(os.environ.get("GEMINI_API_KEY", "")).strip()[:512]
+    title=str(f.get("title") or "").strip()[:500]
+    category=str(f.get("custom_category") or f.get("category") or "အထွေထွေ").strip()[:200]
+    duration=str(f.get("duration") or "60s")[:30]
+    if not title:
+        raise HTTPException(status_code=422,detail="Title must not be empty.")
+    duration_seconds=_duration_seconds(duration)
+    chars_per_sec=_niche_chars_per_second(category)
+    target_chars=max(50, int(round(duration_seconds * chars_per_sec)))
+    minimum_chars=max(1, int(target_chars * 0.85))
+    maximum_chars=int(math.ceil(target_chars * 1.15))
     style=_resolve_script_style(f.get("script_style") or f.get("style"), category, duration)
-    guidance=_category_guidance(category); style_block=SCRIPT_STYLES[style]
+    guidance=_category_guidance(category)
+    style_block=SCRIPT_STYLES[style]
     style_data=_load_script_style_data(f.get("style_examples"))
     style_rules, example_text=_script_style_prompt_parts(style_data, category)
     language=str(f.get("language") or f.get("script_language") or "my").strip().lower()
     language_name="English" if language in {"en","english"} else "Burmese"
-    chars=max(50,int(_duration_seconds(duration)*2.5))
     style_prefix=(
         f"House style: {style_data.get('style_name') or 'Red Cat Myanmar Documentary Style'}. "
         f"Style rules (JSON): {json.dumps(style_rules, ensure_ascii=False)}. "
@@ -1117,7 +1163,10 @@ async def generate_script(request:Request):
     examples_section=("Reference scripts:\n" + example_text + "\n\n") if example_text else ""
     task_prompt=(
         f"Task: Write a useful, engaging {language_name} documentary narration for title {title!r} "
-        f"in category/topic {category!r}. Duration {duration}, approximately {chars} characters. "
+        f"in category/topic {category!r}. Write a script of about {target_chars} Burmese characters "
+        f"(about {duration}) for this title and niche. Do not exceed {maximum_chars} characters and do not go "
+        f"below {minimum_chars} characters. Count characters in Burmese including spaces and punctuation, "
+        "and expand or trim the script to hit the target. "
         f"Category guidance: tone={guidance['tone']}; hooks={guidance['hooks']}; "
         f"structure={guidance['structure']}; avoid={guidance['avoid']}; "
         f"category style rules={guidance['style_rules']}. "
@@ -1126,26 +1175,62 @@ async def generate_script(request:Request):
         "Keep the requested category and delivery-style constraints while prioritizing the house style."
     )
     prompt=style_prefix + "\n\n" + examples_section + task_prompt
+    gemini_result=None
+    text=""
+    source="gemini"
+    model=None
+    attempts=0
+    fallback_reason=None
     try:
         gemini_result=await run_in_threadpool(_gemini_generate_content,prompt,request_key=gemini_key,scope="/generate-script")
-        text=gemini_result["text"]
-        if len(text)<20:raise ValueError("script too short")
-        text=re.sub(r"^\s*```(?:text|markdown)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE).strip()
-        return {"script":text,"source":"gemini","model":gemini_result["model"],"attempts":gemini_result["attempts"],"style":style,"script_style":_style_metadata(style)}
+        text=re.sub(r"^\\s*```(?:text|markdown)?\\s*|\\s*```\\s*$", "", gemini_result["text"], flags=re.IGNORECASE).strip()
+        if len(text)<20:
+            raise ValueError("script too short")
+        model=gemini_result["model"]
+        attempts=gemini_result["attempts"]
+        actual_chars=len(text)
+        if not (minimum_chars <= actual_chars <= maximum_chars):
+            action="expand" if actual_chars < minimum_chars else "trim"
+            correction_prompt=_script_length_prompt(action,target_chars,minimum_chars,maximum_chars,duration,text)
+            try:
+                corrected=await run_in_threadpool(
+                    _gemini_generate_content, correction_prompt, request_key=gemini_key,
+                    scope=f"/generate-script length-{action}"
+                )
+                attempts += corrected["attempts"]
+                corrected_text=corrected["text"].strip()
+                if len(corrected_text)>=20:
+                    text=corrected_text
+                    model=corrected["model"]
+            except Exception as correction_exc:
+                attempts += getattr(correction_exc,"_redcat_attempts",0)
+                print(f"[/generate-script] length correction failed action={action} error={type(correction_exc).__name__}",flush=True)
+        actual_chars=len(text)
+        length_ok=minimum_chars <= actual_chars <= maximum_chars
+        if not length_ok:
+            print(f"[/generate-script] WARNING length_out_of_range actual_chars={actual_chars} target_chars={target_chars} duration={duration}",flush=True)
+        return {
+            "script":text,"source":"gemini","model":model,"attempts":attempts,
+            "target_chars":target_chars,"actual_chars":actual_chars,"duration":duration,"length_ok":length_ok,
+            "style":style,"script_style":_style_metadata(style)
+        }
     except HTTPException:
         raise
-    except GeminiClientError as exc:
-        diagnostics = _gemini_error_diagnostics(exc, gemini_key)
-        fallback_reason = _gemini_error_reason(exc)
-        print(f"[/generate-script] Gemini ClientError: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
-        print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
-        return {"script":_local_script(category,title),"source":"fallback","model":None,"attempts":gemini_result["attempts"] if "gemini_result" in locals() else 0,"reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
     except Exception as exc:
         diagnostics = _gemini_error_diagnostics(exc, gemini_key)
         fallback_reason = _gemini_error_reason(exc)
+        attempts=getattr(exc,"_redcat_attempts",0)
         print(f"[/generate-script] Gemini generation failure: {json.dumps(diagnostics, ensure_ascii=False, default=str)}", flush=True)
-        print(f"[/generate-script] Using local fallback. Reason: {fallback_reason}", flush=True)
-        return {"script":_local_script(category,title),"source":"fallback","reason":fallback_reason,"style":style,"script_style":_style_metadata(style)}
+        source="fallback"
+        text=_local_script(category,title)
+        actual_chars=len(text)
+        length_ok=minimum_chars <= actual_chars <= maximum_chars
+        print(f"[/generate-script] fallback=true actual_chars={actual_chars} target_chars={target_chars} duration={duration}",flush=True)
+        return {
+            "script":text,"source":source,"model":None,"attempts":attempts,"reason":fallback_reason,
+            "target_chars":target_chars,"actual_chars":actual_chars,"duration":duration,"length_ok":length_ok,
+            "style":style,"script_style":_style_metadata(style)
+        }
 
 
 def _auto_images_from_gemini(script,duration,workdir,width,height,request_key=None,metadata=None):
