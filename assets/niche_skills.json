@@ -1,0 +1,20 @@
+{
+  "default_target_chars_per_sec": 2.5,
+  "niches": {
+    "motivation": {
+      "target_chars_per_sec": 2.5
+    },
+    "business": {
+      "target_chars_per_sec": 2.5
+    },
+    "health": {
+      "target_chars_per_sec": 2.5
+    },
+    "story": {
+      "target_chars_per_sec": 2.5
+    },
+    "education": {
+      "target_chars_per_sec": 2.5
+    }
+  }
+}
