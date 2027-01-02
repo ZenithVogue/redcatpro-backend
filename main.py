@@ -1183,7 +1183,7 @@ async def generate_script(request:Request):
     fallback_reason=None
     try:
         gemini_result=await run_in_threadpool(_gemini_generate_content,prompt,request_key=gemini_key,scope="/generate-script")
-        text=re.sub(r"^\\s*```(?:text|markdown)?\\s*|\\s*```\\s*$", "", gemini_result["text"], flags=re.IGNORECASE).strip()
+        text=re.sub(r"^\s*```(?:text|markdown)?\s*|\s*```\s*$", "", gemini_result["text"], flags=re.IGNORECASE).strip()
         if len(text)<20:
             raise ValueError("script too short")
         model=gemini_result["model"]
